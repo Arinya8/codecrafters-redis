@@ -12,8 +12,12 @@ fn main() {
             Ok(mut stream) => {
                 println!("accepted new connection");
                 let mut buf = [0u8; 512];
-                if stream.read(&mut buf).is_ok() {
-                    stream.write_all(b"+PONG\r\n").unwrap();
+                loop {
+                    match stream.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(_) => stream.write_all(b"+PONG\r\n").unwrap(),
+                        Err(_) => break,
+                    }
                 }
             }
             Err(e) => {
