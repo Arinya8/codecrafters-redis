@@ -1,7 +1,11 @@
 #![allow(unused_imports)]
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
 use std::thread;
+
+type Store = Arc<Mutex<HashMap<Vec<u8>, Vec<u8>>>>;
 
 /// Try to parse one RESP array of bulk strings from the front of `buf`.
 /// Returns the parsed arguments and the number of bytes consumed.
@@ -34,7 +38,14 @@ fn parse_command(buf: &[u8]) -> Option<(Vec<Vec<u8>>, usize)> {
     Some((args, pos))
 }
 
-fn handle_client(mut stream: TcpStream) {
+fn bulk_string(value: &[u8]) -> Vec<u8> {
+    let mut r = format!("${}\r\n", value.len()).into_bytes();
+    r.extend_from_slice(value);
+    r.extend_from_slice(b"\r\n");
+    r
+}
+
+fn handle_client(mut stream: TcpStream, store: Store) {
     let mut pending: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 512];
     loop {
@@ -47,11 +58,20 @@ fn handle_client(mut stream: TcpStream) {
             let name = args.first().map(|a| a.to_ascii_uppercase()).unwrap_or_default();
             let reply: Vec<u8> = match name.as_slice() {
                 b"PING" => b"+PONG\r\n".to_vec(),
-                b"ECHO" if args.len() >= 2 => {
-                    let mut r = format!("${}\r\n", args[1].len()).into_bytes();
-                    r.extend_from_slice(&args[1]);
-                    r.extend_from_slice(b"\r\n");
-                    r
+                b"ECHO" if args.len() >= 2 => bulk_string(&args[1]),
+                b"SET" if args.len() >= 3 => {
+                    store
+                        .lock()
+                        .unwrap()
+                        .insert(args[1].clone(), args[2].clone());
+                    b"+OK\r\n".to_vec()
+                }
+                b"GET" if args.len() >= 2 => {
+                    let value = store.lock().unwrap().get(&args[1]).cloned();
+                    match value {
+                        Some(v) => bulk_string(&v),
+                        None => b"$-1\r\n".to_vec(),
+                    }
                 }
                 _ => b"-ERR unknown command\r\n".to_vec(),
             };
@@ -66,12 +86,14 @@ fn main() {
     // You can use print statements as follows for debugging, they'll be visible when running tests.
     println!("Logs from your program will appear here!");
 
+    let store: Store = Arc::new(Mutex::new(HashMap::new()));
     let listener = TcpListener::bind("127.0.0.1:6379").unwrap();
     for stream in listener.incoming() {
         match stream {
             Ok(stream) => {
                 println!("accepted new connection");
-                thread::spawn(move || handle_client(stream));
+                let store = Arc::clone(&store);
+                thread::spawn(move || handle_client(stream, store));
             }
             Err(e) => {
                 println!("error: {}", e);
