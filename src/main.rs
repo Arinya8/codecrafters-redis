@@ -4,8 +4,9 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
-type Store = Arc<Mutex<HashMap<Vec<u8>, Vec<u8>>>>;
+type Store = Arc<Mutex<HashMap<Vec<u8>, (Vec<u8>, Option<Instant>)>>>;
 
 /// Try to parse one RESP array of bulk strings from the front of `buf`.
 /// Returns the parsed arguments and the number of bytes consumed.
@@ -60,14 +61,42 @@ fn handle_client(mut stream: TcpStream, store: Store) {
                 b"PING" => b"+PONG\r\n".to_vec(),
                 b"ECHO" if args.len() >= 2 => bulk_string(&args[1]),
                 b"SET" if args.len() >= 3 => {
+                    let mut expiry = None;
+                    let mut i = 3;
+                    while i + 1 < args.len() {
+                        let opt = args[i].to_ascii_uppercase();
+                        let n = std::str::from_utf8(&args[i + 1])
+                            .ok()
+                            .and_then(|v| v.parse::<u64>().ok());
+                        match (opt.as_slice(), n) {
+                            (b"PX", Some(ms)) => {
+                                expiry = Instant::now().checked_add(Duration::from_millis(ms))
+                            }
+                            (b"EX", Some(s)) => {
+                                expiry = Instant::now().checked_add(Duration::from_secs(s))
+                            }
+                            _ => {}
+                        }
+                        i += 2;
+                    }
                     store
                         .lock()
                         .unwrap()
-                        .insert(args[1].clone(), args[2].clone());
+                        .insert(args[1].clone(), (args[2].clone(), expiry));
                     b"+OK\r\n".to_vec()
                 }
                 b"GET" if args.len() >= 2 => {
-                    let value = store.lock().unwrap().get(&args[1]).cloned();
+                    let value = {
+                        let mut map = store.lock().unwrap();
+                        match map.get(&args[1]) {
+                            Some((_, Some(t))) if *t <= Instant::now() => {
+                                map.remove(&args[1]);
+                                None
+                            }
+                            Some((v, _)) => Some(v.clone()),
+                            None => None,
+                        }
+                    };
                     match value {
                         Some(v) => bulk_string(&v),
                         None => b"$-1\r\n".to_vec(),
