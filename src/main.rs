@@ -7,6 +7,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 type Store = Arc<Mutex<HashMap<Vec<u8>, (Vec<u8>, Option<Instant>)>>>;
+type Lists = Arc<Mutex<HashMap<Vec<u8>, Vec<Vec<u8>>>>>;
 
 /// Try to parse one RESP array of bulk strings from the front of `buf`.
 /// Returns the parsed arguments and the number of bytes consumed.
@@ -46,7 +47,7 @@ fn bulk_string(value: &[u8]) -> Vec<u8> {
     r
 }
 
-fn handle_client(mut stream: TcpStream, store: Store) {
+fn handle_client(mut stream: TcpStream, store: Store, lists: Lists) {
     let mut pending: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 512];
     loop {
@@ -102,6 +103,18 @@ fn handle_client(mut stream: TcpStream, store: Store) {
                         None => b"$-1\r\n".to_vec(),
                     }
                 }
+                b"RPUSH" if args.len() == 3 => {
+                    let mut lists = lists.lock().unwrap();
+                    match lists.entry(args[1].clone()) {
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            let list = entry.insert(vec![args[2].clone()]);
+                            format!(":{}\r\n", list.len()).into_bytes()
+                        }
+                        std::collections::hash_map::Entry::Occupied(_) => {
+                            b"-ERR appending to an existing list is not supported yet\r\n".to_vec()
+                        }
+                    }
+                }
                 _ => b"-ERR unknown command\r\n".to_vec(),
             };
             if stream.write_all(&reply).is_err() {
@@ -116,13 +129,15 @@ fn main() {
     println!("Logs from your program will appear here!");
 
     let store: Store = Arc::new(Mutex::new(HashMap::new()));
+    let lists: Lists = Arc::new(Mutex::new(HashMap::new()));
     let listener = TcpListener::bind("127.0.0.1:6379").unwrap();
     for stream in listener.incoming() {
         match stream {
             Ok(stream) => {
                 println!("accepted new connection");
                 let store = Arc::clone(&store);
-                thread::spawn(move || handle_client(stream, store));
+                let lists = Arc::clone(&lists);
+                thread::spawn(move || handle_client(stream, store, lists));
             }
             Err(e) => {
                 println!("error: {}", e);
