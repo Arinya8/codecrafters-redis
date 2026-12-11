@@ -205,6 +205,9 @@ fn handle_client(mut stream: TcpStream, store: Store, lists: Lists, waiters: Wai
                     let popped = lists
                         .get_mut(&args[1])
                         .and_then(|list| if list.is_empty() { None } else { Some(list.remove(0)) });
+                    if popped.is_some() && lists.get(&args[1]).map(|l| l.is_empty()).unwrap_or(false) {
+                        lists.remove(&args[1]);
+                    }
                     match popped {
                         Some(item) => bulk_string(&item),
                         None => b"$-1\r\n".to_vec(),
@@ -220,10 +223,39 @@ fn handle_client(mut stream: TcpStream, store: Store, lists: Lists, waiters: Wai
                             }
                             None => Vec::new(),
                         };
+                        if lists.get(&args[1]).map(|l| l.is_empty()).unwrap_or(false) {
+                            lists.remove(&args[1]);
+                        }
                         array(&removed)
                     }
                     _ => b"-ERR value is not an integer or out of range\r\n".to_vec(),
                 },
+                b"TYPE" if args.len() == 2 => {
+                    let is_string = {
+                        let mut store = store.lock().unwrap();
+                        match store.get(&args[1]) {
+                            Some((_, Some(deadline))) if *deadline <= Instant::now() => {
+                                store.remove(&args[1]);
+                                false
+                            }
+                            Some(_) => true,
+                            None => false,
+                        }
+                    };
+                    if is_string {
+                        b"+string\r\n".to_vec()
+                    } else if lists
+                        .lock()
+                        .unwrap()
+                        .get(&args[1])
+                        .map(|list| !list.is_empty())
+                        .unwrap_or(false)
+                    {
+                        b"+list\r\n".to_vec()
+                    } else {
+                        b"+none\r\n".to_vec()
+                    }
+                }
                 b"LLEN" if args.len() == 2 => {
                     let lists = lists.lock().unwrap();
                     let len = lists.get(&args[1]).map(|l| l.len()).unwrap_or(0);
