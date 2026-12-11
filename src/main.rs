@@ -123,6 +123,14 @@ fn handle_client(mut stream: TcpStream, store: Store, lists: Lists) {
                     }
                     format!(":{}\r\n", list.len()).into_bytes()
                 }
+                b"LPUSH" if args.len() >= 3 => {
+                    let mut lists = lists.lock().unwrap();
+                    let list = lists.entry(args[1].clone()).or_default();
+                    for item in &args[2..] {
+                        list.insert(0, item.clone());
+                    }
+                    format!(":{}\r\n", list.len()).into_bytes()
+                }
                 b"LRANGE" if args.len() == 4 => {
                     match (parse_int(&args[2]), parse_int(&args[3])) {
                         (Some(start), Some(stop)) => {
