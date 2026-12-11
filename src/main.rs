@@ -103,16 +103,14 @@ fn handle_client(mut stream: TcpStream, store: Store, lists: Lists) {
                         None => b"$-1\r\n".to_vec(),
                     }
                 }
-                b"RPUSH" if args.len() == 3 => {
-                    let mut lists = lists.lock().unwrap();
-                    match lists.entry(args[1].clone()) {
-                        std::collections::hash_map::Entry::Vacant(entry) => {
-                            let list = entry.insert(vec![args[2].clone()]);
-                            format!(":{}\r\n", list.len()).into_bytes()
-                        }
-                        std::collections::hash_map::Entry::Occupied(_) => {
-                            b"-ERR appending to an existing list is not supported yet\r\n".to_vec()
-                        }
+                b"RPUSH" if args.len() >= 3 => {
+                    if args.len() > 3 {
+                        b"-ERR appending multiple elements is not supported yet\r\n".to_vec()
+                    } else {
+                        let mut lists = lists.lock().unwrap();
+                        let list = lists.entry(args[1].clone()).or_default();
+                        list.push(args[2].clone());
+                        format!(":{}\r\n", list.len()).into_bytes()
                     }
                 }
                 _ => b"-ERR unknown command\r\n".to_vec(),
