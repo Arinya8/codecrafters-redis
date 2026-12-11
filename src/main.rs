@@ -133,6 +133,20 @@ fn handle_client(mut stream: TcpStream, store: Store, lists: Lists) {
                         None => b"$-1\r\n".to_vec(),
                     }
                 }
+                b"LPOP" if args.len() == 3 => match parse_int(&args[2]) {
+                    Some(count) if count >= 0 => {
+                        let mut lists = lists.lock().unwrap();
+                        let removed: Vec<Vec<u8>> = match lists.get_mut(&args[1]) {
+                            Some(list) => {
+                                let take = (count as usize).min(list.len());
+                                list.drain(..take).collect()
+                            }
+                            None => Vec::new(),
+                        };
+                        array(&removed)
+                    }
+                    _ => b"-ERR value is not an integer or out of range\r\n".to_vec(),
+                },
                 b"LLEN" if args.len() == 2 => {
                     let lists = lists.lock().unwrap();
                     let len = lists.get(&args[1]).map(|l| l.len()).unwrap_or(0);
