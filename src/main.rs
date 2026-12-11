@@ -123,6 +123,16 @@ fn handle_client(mut stream: TcpStream, store: Store, lists: Lists) {
                     }
                     format!(":{}\r\n", list.len()).into_bytes()
                 }
+                b"LPOP" if args.len() == 2 => {
+                    let mut lists = lists.lock().unwrap();
+                    let popped = lists
+                        .get_mut(&args[1])
+                        .and_then(|list| if list.is_empty() { None } else { Some(list.remove(0)) });
+                    match popped {
+                        Some(item) => bulk_string(&item),
+                        None => b"$-1\r\n".to_vec(),
+                    }
+                }
                 b"LLEN" if args.len() == 2 => {
                     let lists = lists.lock().unwrap();
                     let len = lists.get(&args[1]).map(|l| l.len()).unwrap_or(0);
