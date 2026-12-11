@@ -10,6 +10,15 @@ type Store = Arc<Mutex<HashMap<Vec<u8>, (Vec<u8>, Option<Instant>)>>>;
 type Lists = Arc<Mutex<HashMap<Vec<u8>, Vec<Vec<u8>>>>>;
 type Waiters = Arc<Mutex<HashMap<Vec<u8>, VecDeque<mpsc::Sender<Vec<u8>>>>>>;
 
+/// One stream entry: its ID split into milliseconds and sequence, plus the field/value pairs.
+struct StreamEntry {
+    ms: u64,
+    seq: u64,
+    fields: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+type Streams = Arc<Mutex<HashMap<Vec<u8>, Vec<StreamEntry>>>>;
+
 /// Try to parse one RESP array of bulk strings from the front of `buf`.
 /// Returns the parsed arguments and the number of bytes consumed.
 fn parse_command(buf: &[u8]) -> Option<(Vec<Vec<u8>>, usize)> {
@@ -54,6 +63,12 @@ fn array(items: &[Vec<u8>]) -> Vec<u8> {
         r.extend_from_slice(&bulk_string(item));
     }
     r
+}
+
+fn parse_stream_id(raw: &[u8]) -> Option<(u64, u64)> {
+    let text = std::str::from_utf8(raw).ok()?;
+    let (ms, seq) = text.split_once('-')?;
+    Some((ms.parse().ok()?, seq.parse().ok()?))
 }
 
 fn parse_timeout(raw: &[u8]) -> Option<f64> {
@@ -101,7 +116,13 @@ fn serve_waiters(
     }
 }
 
-fn handle_client(mut stream: TcpStream, store: Store, lists: Lists, waiters: Waiters) {
+fn handle_client(
+    mut stream: TcpStream,
+    store: Store,
+    lists: Lists,
+    waiters: Waiters,
+    streams: Streams,
+) {
     let mut pending: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 512];
     loop {
@@ -230,6 +251,24 @@ fn handle_client(mut stream: TcpStream, store: Store, lists: Lists, waiters: Wai
                     }
                     _ => b"-ERR value is not an integer or out of range\r\n".to_vec(),
                 },
+                b"XADD" if args.len() >= 5 && args.len() % 2 == 1 => {
+                    match parse_stream_id(&args[2]) {
+                        Some((ms, seq)) => {
+                            let fields: Vec<(Vec<u8>, Vec<u8>)> = args[3..]
+                                .chunks(2)
+                                .map(|pair| (pair[0].clone(), pair[1].clone()))
+                                .collect();
+                            streams
+                                .lock()
+                                .unwrap()
+                                .entry(args[1].clone())
+                                .or_default()
+                                .push(StreamEntry { ms, seq, fields });
+                            bulk_string(&args[2])
+                        }
+                        None => b"-ERR invalid stream ID\r\n".to_vec(),
+                    }
+                }
                 b"TYPE" if args.len() == 2 => {
                     let is_string = {
                         let mut store = store.lock().unwrap();
@@ -252,6 +291,8 @@ fn handle_client(mut stream: TcpStream, store: Store, lists: Lists, waiters: Wai
                         .unwrap_or(false)
                     {
                         b"+list\r\n".to_vec()
+                    } else if streams.lock().unwrap().contains_key(&args[1]) {
+                        b"+stream\r\n".to_vec()
                     } else {
                         b"+none\r\n".to_vec()
                     }
@@ -316,6 +357,7 @@ fn main() {
     let store: Store = Arc::new(Mutex::new(HashMap::new()));
     let lists: Lists = Arc::new(Mutex::new(HashMap::new()));
     let waiters: Waiters = Arc::new(Mutex::new(HashMap::new()));
+    let streams: Streams = Arc::new(Mutex::new(HashMap::new()));
     let listener = TcpListener::bind("127.0.0.1:6379").unwrap();
     for stream in listener.incoming() {
         match stream {
@@ -324,7 +366,8 @@ fn main() {
                 let store = Arc::clone(&store);
                 let lists = Arc::clone(&lists);
                 let waiters = Arc::clone(&waiters);
-                thread::spawn(move || handle_client(stream, store, lists, waiters));
+                let streams = Arc::clone(&streams);
+                thread::spawn(move || handle_client(stream, store, lists, waiters, streams));
             }
             Err(e) => {
                 println!("error: {}", e);
