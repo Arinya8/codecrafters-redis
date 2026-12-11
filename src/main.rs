@@ -1,13 +1,14 @@
 #![allow(unused_imports)]
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 type Store = Arc<Mutex<HashMap<Vec<u8>, (Vec<u8>, Option<Instant>)>>>;
 type Lists = Arc<Mutex<HashMap<Vec<u8>, Vec<Vec<u8>>>>>;
+type Waiters = Arc<Mutex<HashMap<Vec<u8>, VecDeque<mpsc::Sender<Vec<u8>>>>>>;
 
 /// Try to parse one RESP array of bulk strings from the front of `buf`.
 /// Returns the parsed arguments and the number of bytes consumed.
@@ -59,7 +60,33 @@ fn parse_int(raw: &[u8]) -> Option<i64> {
     std::str::from_utf8(raw).ok()?.trim().parse().ok()
 }
 
-fn handle_client(mut stream: TcpStream, store: Store, lists: Lists) {
+/// Hand newly available elements to clients blocked in BLPOP, oldest waiter first.
+fn serve_waiters(
+    lists: &mut HashMap<Vec<u8>, Vec<Vec<u8>>>,
+    waiters: &mut HashMap<Vec<u8>, VecDeque<mpsc::Sender<Vec<u8>>>>,
+    key: &[u8],
+) {
+    loop {
+        if !waiters.get(key).map(|q| !q.is_empty()).unwrap_or(false) {
+            break;
+        }
+        let item = match lists.get_mut(key) {
+            Some(list) if !list.is_empty() => list.remove(0),
+            _ => break,
+        };
+        match waiters.get_mut(key).and_then(|q| q.pop_front()) {
+            Some(tx) => {
+                let _ = tx.send(item);
+            }
+            None => break,
+        }
+    }
+    if waiters.get(key).map(|q| q.is_empty()).unwrap_or(false) {
+        waiters.remove(key);
+    }
+}
+
+fn handle_client(mut stream: TcpStream, store: Store, lists: Lists, waiters: Waiters) {
     let mut pending: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 512];
     loop {
@@ -117,12 +144,42 @@ fn handle_client(mut stream: TcpStream, store: Store, lists: Lists) {
                 }
                 b"RPUSH" if args.len() >= 3 => {
                     let mut lists = lists.lock().unwrap();
-                    let list = lists.entry(args[1].clone()).or_default();
-                    for item in &args[2..] {
-                        list.push(item.clone());
-                    }
-                    format!(":{}\r\n", list.len()).into_bytes()
+                    let len = {
+                        let list = lists.entry(args[1].clone()).or_default();
+                        for item in &args[2..] {
+                            list.push(item.clone());
+                        }
+                        list.len()
+                    };
+                    let mut waiting = waiters.lock().unwrap();
+                    serve_waiters(&mut lists, &mut waiting, &args[1]);
+                    format!(":{}\r\n", len).into_bytes()
                 }
+                b"BLPOP" if args.len() == 3 => match parse_int(&args[2]) {
+                    Some(0) => {
+                        let key = args[1].clone();
+                        let mut lists_guard = lists.lock().unwrap();
+                        let ready = match lists_guard.get_mut(&key) {
+                            Some(list) if !list.is_empty() => Some(list.remove(0)),
+                            _ => None,
+                        };
+                        if let Some(item) = ready {
+                            array(&[key, item])
+                        } else {
+                            let (tx, rx) = mpsc::channel();
+                            {
+                                let mut waiting = waiters.lock().unwrap();
+                                waiting.entry(key.clone()).or_default().push_back(tx);
+                            }
+                            drop(lists_guard);
+                            match rx.recv() {
+                                Ok(item) => array(&[key, item]),
+                                Err(_) => b"*-1\r\n".to_vec(),
+                            }
+                        }
+                    }
+                    _ => b"-ERR only a zero timeout is supported yet\r\n".to_vec(),
+                },
                 b"LPOP" if args.len() == 2 => {
                     let mut lists = lists.lock().unwrap();
                     let popped = lists
@@ -154,11 +211,16 @@ fn handle_client(mut stream: TcpStream, store: Store, lists: Lists) {
                 }
                 b"LPUSH" if args.len() >= 3 => {
                     let mut lists = lists.lock().unwrap();
-                    let list = lists.entry(args[1].clone()).or_default();
-                    for item in &args[2..] {
-                        list.insert(0, item.clone());
-                    }
-                    format!(":{}\r\n", list.len()).into_bytes()
+                    let len = {
+                        let list = lists.entry(args[1].clone()).or_default();
+                        for item in &args[2..] {
+                            list.insert(0, item.clone());
+                        }
+                        list.len()
+                    };
+                    let mut waiting = waiters.lock().unwrap();
+                    serve_waiters(&mut lists, &mut waiting, &args[1]);
+                    format!(":{}\r\n", len).into_bytes()
                 }
                 b"LRANGE" if args.len() == 4 => {
                     match (parse_int(&args[2]), parse_int(&args[3])) {
@@ -201,6 +263,7 @@ fn main() {
 
     let store: Store = Arc::new(Mutex::new(HashMap::new()));
     let lists: Lists = Arc::new(Mutex::new(HashMap::new()));
+    let waiters: Waiters = Arc::new(Mutex::new(HashMap::new()));
     let listener = TcpListener::bind("127.0.0.1:6379").unwrap();
     for stream in listener.incoming() {
         match stream {
@@ -208,7 +271,8 @@ fn main() {
                 println!("accepted new connection");
                 let store = Arc::clone(&store);
                 let lists = Arc::clone(&lists);
-                thread::spawn(move || handle_client(stream, store, lists));
+                let waiters = Arc::clone(&waiters);
+                thread::spawn(move || handle_client(stream, store, lists, waiters));
             }
             Err(e) => {
                 println!("error: {}", e);
