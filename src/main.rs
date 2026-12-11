@@ -104,14 +104,12 @@ fn handle_client(mut stream: TcpStream, store: Store, lists: Lists) {
                     }
                 }
                 b"RPUSH" if args.len() >= 3 => {
-                    if args.len() > 3 {
-                        b"-ERR appending multiple elements is not supported yet\r\n".to_vec()
-                    } else {
-                        let mut lists = lists.lock().unwrap();
-                        let list = lists.entry(args[1].clone()).or_default();
-                        list.push(args[2].clone());
-                        format!(":{}\r\n", list.len()).into_bytes()
+                    let mut lists = lists.lock().unwrap();
+                    let list = lists.entry(args[1].clone()).or_default();
+                    for item in &args[2..] {
+                        list.push(item.clone());
                     }
+                    format!(":{}\r\n", list.len()).into_bytes()
                 }
                 _ => b"-ERR unknown command\r\n".to_vec(),
             };
