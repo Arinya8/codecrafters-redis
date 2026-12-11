@@ -126,19 +126,25 @@ fn handle_client(mut stream: TcpStream, store: Store, lists: Lists) {
                 b"LRANGE" if args.len() == 4 => {
                     match (parse_int(&args[2]), parse_int(&args[3])) {
                         (Some(start), Some(stop)) => {
-                            if start < 0 || stop < 0 {
-                                b"-ERR negative indexes are not supported yet\r\n".to_vec()
-                            } else {
-                                let lists = lists.lock().unwrap();
-                                let selected: Vec<Vec<u8>> = match lists.get(&args[1]) {
-                                    Some(list) if start < list.len() as i64 && start <= stop => {
-                                        let end = (stop.min(list.len() as i64 - 1)) as usize;
-                                        list[start as usize..=end].to_vec()
+                            let lists = lists.lock().unwrap();
+                            let selected: Vec<Vec<u8>> = match lists.get(&args[1]) {
+                                Some(list) => {
+                                    let len = list.len() as i64;
+                                    // Negative indexes count from the end; one that falls before
+                                    // the first element is treated as index 0.
+                                    let resolve = |i: i64| if i < 0 { (len + i).max(0) } else { i };
+                                    let start = resolve(start);
+                                    let stop = resolve(stop);
+                                    if start < len && start <= stop {
+                                        let end = stop.min(len - 1);
+                                        list[start as usize..=end as usize].to_vec()
+                                    } else {
+                                        Vec::new()
                                     }
-                                    _ => Vec::new(),
-                                };
-                                array(&selected)
-                            }
+                                }
+                                None => Vec::new(),
+                            };
+                            array(&selected)
                         }
                         _ => b"-ERR value is not an integer or out of range\r\n".to_vec(),
                     }
