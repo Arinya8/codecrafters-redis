@@ -253,18 +253,29 @@ fn handle_client(
                 },
                 b"XADD" if args.len() >= 5 && args.len() % 2 == 1 => {
                     match parse_stream_id(&args[2]) {
+                        Some((0, 0)) => {
+                            b"-ERR The ID specified in XADD must be greater than 0-0\r\n".to_vec()
+                        }
                         Some((ms, seq)) => {
-                            let fields: Vec<(Vec<u8>, Vec<u8>)> = args[3..]
-                                .chunks(2)
-                                .map(|pair| (pair[0].clone(), pair[1].clone()))
-                                .collect();
-                            streams
-                                .lock()
-                                .unwrap()
-                                .entry(args[1].clone())
-                                .or_default()
-                                .push(StreamEntry { ms, seq, fields });
-                            bulk_string(&args[2])
+                            let mut streams_guard = streams.lock().unwrap();
+                            // A new entry's ID has to beat the newest one already in the stream.
+                            let newer_than_top = match streams_guard.get(&args[1]).and_then(|e| e.last()) {
+                                Some(top) => ms > top.ms || (ms == top.ms && seq > top.seq),
+                                None => true,
+                            };
+                            if !newer_than_top {
+                                b"-ERR The ID specified in XADD is equal or smaller than the target stream top item\r\n".to_vec()
+                            } else {
+                                let fields: Vec<(Vec<u8>, Vec<u8>)> = args[3..]
+                                    .chunks(2)
+                                    .map(|pair| (pair[0].clone(), pair[1].clone()))
+                                    .collect();
+                                streams_guard
+                                    .entry(args[1].clone())
+                                    .or_default()
+                                    .push(StreamEntry { ms, seq, fields });
+                                bulk_string(&args[2])
+                            }
                         }
                         None => b"-ERR invalid stream ID\r\n".to_vec(),
                     }
