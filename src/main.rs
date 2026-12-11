@@ -47,6 +47,18 @@ fn bulk_string(value: &[u8]) -> Vec<u8> {
     r
 }
 
+fn array(items: &[Vec<u8>]) -> Vec<u8> {
+    let mut r = format!("*{}\r\n", items.len()).into_bytes();
+    for item in items {
+        r.extend_from_slice(&bulk_string(item));
+    }
+    r
+}
+
+fn parse_int(raw: &[u8]) -> Option<i64> {
+    std::str::from_utf8(raw).ok()?.trim().parse().ok()
+}
+
 fn handle_client(mut stream: TcpStream, store: Store, lists: Lists) {
     let mut pending: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 512];
@@ -110,6 +122,26 @@ fn handle_client(mut stream: TcpStream, store: Store, lists: Lists) {
                         list.push(item.clone());
                     }
                     format!(":{}\r\n", list.len()).into_bytes()
+                }
+                b"LRANGE" if args.len() == 4 => {
+                    match (parse_int(&args[2]), parse_int(&args[3])) {
+                        (Some(start), Some(stop)) => {
+                            if start < 0 || stop < 0 {
+                                b"-ERR negative indexes are not supported yet\r\n".to_vec()
+                            } else {
+                                let lists = lists.lock().unwrap();
+                                let selected: Vec<Vec<u8>> = match lists.get(&args[1]) {
+                                    Some(list) if start < list.len() as i64 && start <= stop => {
+                                        let end = (stop.min(list.len() as i64 - 1)) as usize;
+                                        list[start as usize..=end].to_vec()
+                                    }
+                                    _ => Vec::new(),
+                                };
+                                array(&selected)
+                            }
+                        }
+                        _ => b"-ERR value is not an integer or out of range\r\n".to_vec(),
+                    }
                 }
                 _ => b"-ERR unknown command\r\n".to_vec(),
             };
