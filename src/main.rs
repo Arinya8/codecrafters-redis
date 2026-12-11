@@ -56,6 +56,10 @@ fn array(items: &[Vec<u8>]) -> Vec<u8> {
     r
 }
 
+fn parse_timeout(raw: &[u8]) -> Option<f64> {
+    std::str::from_utf8(raw).ok()?.trim().parse().ok()
+}
+
 fn parse_int(raw: &[u8]) -> Option<i64> {
     std::str::from_utf8(raw).ok()?.trim().parse().ok()
 }
@@ -76,9 +80,20 @@ fn serve_waiters(
         };
         match waiters.get_mut(key).and_then(|q| q.pop_front()) {
             Some(tx) => {
-                let _ = tx.send(item);
+                // A waiter whose timeout already fired is gone; put the element
+                // back and offer it to the next client in line.
+                if let Err(mpsc::SendError(give_back)) = tx.send(item) {
+                    if let Some(list) = lists.get_mut(key) {
+                        list.insert(0, give_back);
+                    }
+                }
             }
-            None => break,
+            None => {
+                if let Some(list) = lists.get_mut(key) {
+                    list.insert(0, item);
+                }
+                break;
+            }
         }
     }
     if waiters.get(key).map(|q| q.is_empty()).unwrap_or(false) {
@@ -155,8 +170,8 @@ fn handle_client(mut stream: TcpStream, store: Store, lists: Lists, waiters: Wai
                     serve_waiters(&mut lists, &mut waiting, &args[1]);
                     format!(":{}\r\n", len).into_bytes()
                 }
-                b"BLPOP" if args.len() == 3 => match parse_int(&args[2]) {
-                    Some(0) => {
+                b"BLPOP" if args.len() == 3 => match parse_timeout(&args[2]) {
+                    Some(seconds) if seconds >= 0.0 => {
                         let key = args[1].clone();
                         let mut lists_guard = lists.lock().unwrap();
                         let ready = match lists_guard.get_mut(&key) {
@@ -172,13 +187,18 @@ fn handle_client(mut stream: TcpStream, store: Store, lists: Lists, waiters: Wai
                                 waiting.entry(key.clone()).or_default().push_back(tx);
                             }
                             drop(lists_guard);
-                            match rx.recv() {
-                                Ok(item) => array(&[key, item]),
-                                Err(_) => b"*-1\r\n".to_vec(),
+                            let received = if seconds == 0.0 {
+                                rx.recv().ok()
+                            } else {
+                                rx.recv_timeout(Duration::from_secs_f64(seconds)).ok()
+                            };
+                            match received {
+                                Some(item) => array(&[key, item]),
+                                None => b"*-1\r\n".to_vec(),
                             }
                         }
                     }
-                    _ => b"-ERR only a zero timeout is supported yet\r\n".to_vec(),
+                    _ => b"-ERR timeout is not a float or out of range\r\n".to_vec(),
                 },
                 b"LPOP" if args.len() == 2 => {
                     let mut lists = lists.lock().unwrap();
