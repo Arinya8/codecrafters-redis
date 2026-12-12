@@ -65,6 +65,16 @@ fn array(items: &[Vec<u8>]) -> Vec<u8> {
     r
 }
 
+/// A range bound: "<ms>-<seq>", or a bare "<ms>" where the sequence defaults to 0
+/// for a start and to the largest possible value for an end.
+fn parse_range_bound(raw: &[u8], is_end: bool) -> Option<(u64, u64)> {
+    let text = std::str::from_utf8(raw).ok()?;
+    match text.split_once('-') {
+        Some((ms, seq)) => Some((ms.parse().ok()?, seq.parse().ok()?)),
+        None => Some((text.parse().ok()?, if is_end { u64::MAX } else { 0 })),
+    }
+}
+
 fn parse_stream_id(raw: &[u8]) -> Option<(u64, u64)> {
     let text = std::str::from_utf8(raw).ok()?;
     let (ms, seq) = text.split_once('-')?;
@@ -251,6 +261,42 @@ fn handle_client(
                     }
                     _ => b"-ERR value is not an integer or out of range\r\n".to_vec(),
                 },
+                b"XRANGE" if args.len() == 4 => {
+                    match (
+                        parse_range_bound(&args[2], false),
+                        parse_range_bound(&args[3], true),
+                    ) {
+                        (Some(start), Some(end)) => {
+                            let streams_guard = streams.lock().unwrap();
+                            let mut reply = Vec::new();
+                            let matching: Vec<&StreamEntry> = streams_guard
+                                .get(&args[1])
+                                .map(|entries| {
+                                    entries
+                                        .iter()
+                                        .filter(|e| (e.ms, e.seq) >= start && (e.ms, e.seq) <= end)
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            reply.extend_from_slice(format!("*{}\r\n", matching.len()).as_bytes());
+                            for entry in matching {
+                                reply.extend_from_slice(b"*2\r\n");
+                                reply.extend_from_slice(
+                                    &bulk_string(format!("{}-{}", entry.ms, entry.seq).as_bytes()),
+                                );
+                                reply.extend_from_slice(
+                                    format!("*{}\r\n", entry.fields.len() * 2).as_bytes(),
+                                );
+                                for (field, value) in &entry.fields {
+                                    reply.extend_from_slice(&bulk_string(field));
+                                    reply.extend_from_slice(&bulk_string(value));
+                                }
+                            }
+                            reply
+                        }
+                        _ => b"-ERR invalid stream ID\r\n".to_vec(),
+                    }
+                }
                 b"XADD" if args.len() >= 5 && args.len() % 2 == 1 && args[2] == b"*" => {
                     let mut streams_guard = streams.lock().unwrap();
                     let now_ms = std::time::SystemTime::now()
