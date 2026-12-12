@@ -251,6 +251,45 @@ fn handle_client(
                     }
                     _ => b"-ERR value is not an integer or out of range\r\n".to_vec(),
                 },
+                b"XADD" if args.len() >= 5 && args.len() % 2 == 1 && args[2].ends_with(b"-*") => {
+                    let ms_part = &args[2][..args[2].len() - 2];
+                    match std::str::from_utf8(ms_part).ok().and_then(|t| t.parse::<u64>().ok()) {
+                        Some(ms) => {
+                            let mut streams_guard = streams.lock().unwrap();
+                            let (usable, seq) = match streams_guard.get(&args[1]) {
+                                Some(entries) => {
+                                    let top_ms = entries.last().map(|e| e.ms).unwrap_or(0);
+                                    let usable = entries.is_empty() || ms >= top_ms;
+                                    // Continue the sequence for this millisecond, or start
+                                    // it: 1 when the time part is 0, 0 otherwise.
+                                    let next = entries
+                                        .iter()
+                                        .filter(|e| e.ms == ms)
+                                        .map(|e| e.seq)
+                                        .max()
+                                        .map(|last| last + 1)
+                                        .unwrap_or(if ms == 0 { 1 } else { 0 });
+                                    (usable, next)
+                                }
+                                None => (true, if ms == 0 { 1 } else { 0 }),
+                            };
+                            if !usable {
+                                b"-ERR The ID specified in XADD is equal or smaller than the target stream top item\r\n".to_vec()
+                            } else {
+                                let fields: Vec<(Vec<u8>, Vec<u8>)> = args[3..]
+                                    .chunks(2)
+                                    .map(|pair| (pair[0].clone(), pair[1].clone()))
+                                    .collect();
+                                streams_guard
+                                    .entry(args[1].clone())
+                                    .or_default()
+                                    .push(StreamEntry { ms, seq, fields });
+                                bulk_string(format!("{}-{}", ms, seq).as_bytes())
+                            }
+                        }
+                        None => b"-ERR invalid stream ID\r\n".to_vec(),
+                    }
+                }
                 b"XADD" if args.len() >= 5 && args.len() % 2 == 1 => {
                     match parse_stream_id(&args[2]) {
                         Some((0, 0)) => {
