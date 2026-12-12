@@ -251,6 +251,28 @@ fn handle_client(
                     }
                     _ => b"-ERR value is not an integer or out of range\r\n".to_vec(),
                 },
+                b"XADD" if args.len() >= 5 && args.len() % 2 == 1 && args[2] == b"*" => {
+                    let mut streams_guard = streams.lock().unwrap();
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|since_epoch| since_epoch.as_millis() as u64)
+                        .unwrap_or(0);
+                    // Use the wall clock, unless the stream is already ahead of it, and
+                    // bump the sequence when that millisecond is already taken.
+                    let (ms, seq) = match streams_guard.get(&args[1]).and_then(|e| e.last()) {
+                        Some(top) if top.ms >= now_ms => (top.ms, top.seq + 1),
+                        _ => (now_ms, 0),
+                    };
+                    let fields: Vec<(Vec<u8>, Vec<u8>)> = args[3..]
+                        .chunks(2)
+                        .map(|pair| (pair[0].clone(), pair[1].clone()))
+                        .collect();
+                    streams_guard
+                        .entry(args[1].clone())
+                        .or_default()
+                        .push(StreamEntry { ms, seq, fields });
+                    bulk_string(format!("{}-{}", ms, seq).as_bytes())
+                }
                 b"XADD" if args.len() >= 5 && args.len() % 2 == 1 && args[2].ends_with(b"-*") => {
                     let ms_part = &args[2][..args[2].len() - 2];
                     match std::str::from_utf8(ms_part).ok().and_then(|t| t.parse::<u64>().ok()) {
