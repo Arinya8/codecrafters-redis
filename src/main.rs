@@ -68,6 +68,9 @@ fn array(items: &[Vec<u8>]) -> Vec<u8> {
 /// A range bound: "<ms>-<seq>", or a bare "<ms>" where the sequence defaults to 0
 /// for a start and to the largest possible value for an end.
 fn parse_range_bound(raw: &[u8], is_end: bool) -> Option<(u64, u64)> {
+    if raw == b"-" {
+        return Some((0, 0));
+    }
     let text = std::str::from_utf8(raw).ok()?;
     match text.split_once('-') {
         Some((ms, seq)) => Some((ms.parse().ok()?, seq.parse().ok()?)),
