@@ -267,6 +267,43 @@ fn handle_client(
                     }
                     _ => b"-ERR value is not an integer or out of range\r\n".to_vec(),
                 },
+                b"XREAD" if args.len() == 4 && args[1].eq_ignore_ascii_case(b"STREAMS") => {
+                    match parse_range_bound(&args[3], false) {
+                        Some(after) => {
+                            let streams_guard = streams.lock().unwrap();
+                            // XREAD is exclusive: only entries newer than the given ID.
+                            let matching: Vec<&StreamEntry> = streams_guard
+                                .get(&args[2])
+                                .map(|entries| {
+                                    entries.iter().filter(|e| (e.ms, e.seq) > after).collect()
+                                })
+                                .unwrap_or_default();
+                            if matching.is_empty() {
+                                b"*-1\r\n".to_vec()
+                            } else {
+                                let mut reply = Vec::new();
+                                reply.extend_from_slice(b"*1\r\n*2\r\n");
+                                reply.extend_from_slice(&bulk_string(&args[2]));
+                                reply.extend_from_slice(format!("*{}\r\n", matching.len()).as_bytes());
+                                for entry in matching {
+                                    reply.extend_from_slice(b"*2\r\n");
+                                    reply.extend_from_slice(
+                                        &bulk_string(format!("{}-{}", entry.ms, entry.seq).as_bytes()),
+                                    );
+                                    reply.extend_from_slice(
+                                        format!("*{}\r\n", entry.fields.len() * 2).as_bytes(),
+                                    );
+                                    for (field, value) in &entry.fields {
+                                        reply.extend_from_slice(&bulk_string(field));
+                                        reply.extend_from_slice(&bulk_string(value));
+                                    }
+                                }
+                                reply
+                            }
+                        }
+                        None => b"-ERR invalid stream ID\r\n".to_vec(),
+                    }
+                }
                 b"XRANGE" if args.len() == 4 => {
                     match (
                         parse_range_bound(&args[2], false),
