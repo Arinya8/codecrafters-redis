@@ -267,23 +267,51 @@ fn handle_client(
                     }
                     _ => b"-ERR value is not an integer or out of range\r\n".to_vec(),
                 },
-                b"XREAD" if args.len() == 4 && args[1].eq_ignore_ascii_case(b"STREAMS") => {
-                    match parse_range_bound(&args[3], false) {
-                        Some(after) => {
-                            let streams_guard = streams.lock().unwrap();
-                            // XREAD is exclusive: only entries newer than the given ID.
+                b"XREAD"
+                    if args.len() >= 4
+                        && (args.len() - 2) % 2 == 0
+                        && args[1].eq_ignore_ascii_case(b"STREAMS") =>
+                {
+                    let pairs = (args.len() - 2) / 2;
+                    let keys = &args[2..2 + pairs];
+                    let ids = &args[2 + pairs..];
+                    let mut bounds = Vec::with_capacity(pairs);
+                    let mut bad_id = false;
+                    for id in ids {
+                        match parse_range_bound(id, false) {
+                            Some(bound) => bounds.push(bound),
+                            None => {
+                                bad_id = true;
+                                break;
+                            }
+                        }
+                    }
+                    if bad_id {
+                        b"-ERR invalid stream ID\r\n".to_vec()
+                    } else {
+                        let streams_guard = streams.lock().unwrap();
+                        // XREAD is exclusive: only entries newer than the given ID.
+                        // Streams with nothing new are left out of the reply.
+                        let mut found: Vec<(&Vec<u8>, Vec<&StreamEntry>)> = Vec::new();
+                        for (key, after) in keys.iter().zip(bounds.iter()) {
                             let matching: Vec<&StreamEntry> = streams_guard
-                                .get(&args[2])
+                                .get(key)
                                 .map(|entries| {
-                                    entries.iter().filter(|e| (e.ms, e.seq) > after).collect()
+                                    entries.iter().filter(|e| (e.ms, e.seq) > *after).collect()
                                 })
                                 .unwrap_or_default();
-                            if matching.is_empty() {
-                                b"*-1\r\n".to_vec()
-                            } else {
-                                let mut reply = Vec::new();
-                                reply.extend_from_slice(b"*1\r\n*2\r\n");
-                                reply.extend_from_slice(&bulk_string(&args[2]));
+                            if !matching.is_empty() {
+                                found.push((key, matching));
+                            }
+                        }
+                        if found.is_empty() {
+                            b"*-1\r\n".to_vec()
+                        } else {
+                            let mut reply = Vec::new();
+                            reply.extend_from_slice(format!("*{}\r\n", found.len()).as_bytes());
+                            for (key, matching) in found {
+                                reply.extend_from_slice(b"*2\r\n");
+                                reply.extend_from_slice(&bulk_string(key));
                                 reply.extend_from_slice(format!("*{}\r\n", matching.len()).as_bytes());
                                 for entry in matching {
                                     reply.extend_from_slice(b"*2\r\n");
@@ -298,10 +326,9 @@ fn handle_client(
                                         reply.extend_from_slice(&bulk_string(value));
                                     }
                                 }
-                                reply
                             }
+                            reply
                         }
-                        None => b"-ERR invalid stream ID\r\n".to_vec(),
                     }
                 }
                 b"XRANGE" if args.len() == 4 => {
