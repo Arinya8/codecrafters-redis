@@ -18,6 +18,9 @@ struct StreamEntry {
 }
 
 type Streams = Arc<Mutex<HashMap<Vec<u8>, Vec<StreamEntry>>>>;
+/// Clients parked in a blocking XREAD. Each push wakes them all; each re-checks
+/// its own keys and ignores the wake-up if nothing relevant arrived.
+type StreamWaiters = Arc<Mutex<Vec<mpsc::Sender<()>>>>;
 
 /// Try to parse one RESP array of bulk strings from the front of `buf`.
 /// Returns the parsed arguments and the number of bytes consumed.
@@ -132,12 +135,18 @@ fn serve_waiters(
     }
 }
 
+fn notify_stream_waiters(waiters: &Mutex<Vec<mpsc::Sender<()>>>) {
+    let mut parked = waiters.lock().unwrap();
+    parked.retain(|tx| tx.send(()).is_ok());
+}
+
 fn handle_client(
     mut stream: TcpStream,
     store: Store,
     lists: Lists,
     waiters: Waiters,
     streams: Streams,
+    stream_waiters: StreamWaiters,
 ) {
     let mut pending: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 512];
@@ -268,6 +277,105 @@ fn handle_client(
                     _ => b"-ERR value is not an integer or out of range\r\n".to_vec(),
                 },
                 b"XREAD"
+                    if args.len() >= 6
+                        && args[1].eq_ignore_ascii_case(b"BLOCK")
+                        && args[3].eq_ignore_ascii_case(b"STREAMS")
+                        && (args.len() - 4) % 2 == 0 =>
+                {
+                    let timeout = parse_int(&args[2]).filter(|ms| *ms >= 0);
+                    let pairs = (args.len() - 4) / 2;
+                    let keys = &args[4..4 + pairs];
+                    let ids = &args[4 + pairs..];
+                    let mut bounds = Vec::with_capacity(pairs);
+                    let mut bad_id = false;
+                    for id in ids {
+                        match parse_range_bound(id, false) {
+                            Some(bound) => bounds.push(bound),
+                            None => {
+                                bad_id = true;
+                                break;
+                            }
+                        }
+                    }
+                    if timeout.is_none() || bad_id {
+                        b"-ERR invalid BLOCK argument\r\n".to_vec()
+                    } else {
+                        let scan = |keys: &[Vec<u8>], bounds: &[(u64, u64)]| -> Option<Vec<u8>> {
+                            let streams_guard = streams.lock().unwrap();
+                            let mut found: Vec<(&Vec<u8>, Vec<&StreamEntry>)> = Vec::new();
+                            for (key, after) in keys.iter().zip(bounds.iter()) {
+                                let matching: Vec<&StreamEntry> = streams_guard
+                                    .get(key)
+                                    .map(|entries| {
+                                        entries.iter().filter(|e| (e.ms, e.seq) > *after).collect()
+                                    })
+                                    .unwrap_or_default();
+                                if !matching.is_empty() {
+                                    found.push((key, matching));
+                                }
+                            }
+                            if found.is_empty() {
+                                None
+                            } else {
+                                let mut reply = Vec::new();
+                                reply.extend_from_slice(format!("*{}\r\n", found.len()).as_bytes());
+                                for (key, matching) in found {
+                                    reply.extend_from_slice(b"*2\r\n");
+                                    reply.extend_from_slice(&bulk_string(key));
+                                    reply.extend_from_slice(format!("*{}\r\n", matching.len()).as_bytes());
+                                    for entry in matching {
+                                        reply.extend_from_slice(b"*2\r\n");
+                                        reply.extend_from_slice(
+                                            &bulk_string(format!("{}-{}", entry.ms, entry.seq).as_bytes()),
+                                        );
+                                        reply.extend_from_slice(
+                                            format!("*{}\r\n", entry.fields.len() * 2).as_bytes(),
+                                        );
+                                        for (field, value) in &entry.fields {
+                                            reply.extend_from_slice(&bulk_string(field));
+                                            reply.extend_from_slice(&bulk_string(value));
+                                        }
+                                    }
+                                }
+                                Some(reply)
+                            }
+                        };
+                        if let Some(reply) = scan(keys, &bounds) {
+                            reply
+                        } else {
+                            let (tx, rx) = mpsc::channel();
+                            stream_waiters.lock().unwrap().push(tx);
+                            let deadline = match timeout {
+                                Some(0) => None,
+                                Some(ms) => Some(Instant::now() + Duration::from_millis(ms as u64)),
+                                None => None,
+                            };
+                            loop {
+                                let wait = match deadline {
+                                    Some(end) => {
+                                        let now = Instant::now();
+                                        if now >= end {
+                                            break b"*-1\r\n".to_vec();
+                                        }
+                                        end - now
+                                    }
+                                    None => Duration::from_secs(3600),
+                                };
+                                let woken = match deadline {
+                                    Some(_) => rx.recv_timeout(wait).is_ok(),
+                                    None => rx.recv().is_ok(),
+                                };
+                                if let Some(reply) = scan(keys, &bounds) {
+                                    break reply;
+                                }
+                                if !woken {
+                                    break b"*-1\r\n".to_vec();
+                                }
+                            }
+                        }
+                    }
+                }
+                b"XREAD"
                     if args.len() >= 4
                         && (args.len() - 2) % 2 == 0
                         && args[1].eq_ignore_ascii_case(b"STREAMS") =>
@@ -387,6 +495,7 @@ fn handle_client(
                         .entry(args[1].clone())
                         .or_default()
                         .push(StreamEntry { ms, seq, fields });
+                    notify_stream_waiters(&stream_waiters);
                     bulk_string(format!("{}-{}", ms, seq).as_bytes())
                 }
                 b"XADD" if args.len() >= 5 && args.len() % 2 == 1 && args[2].ends_with(b"-*") => {
@@ -422,6 +531,7 @@ fn handle_client(
                                     .entry(args[1].clone())
                                     .or_default()
                                     .push(StreamEntry { ms, seq, fields });
+                                notify_stream_waiters(&stream_waiters);
                                 bulk_string(format!("{}-{}", ms, seq).as_bytes())
                             }
                         }
@@ -451,6 +561,7 @@ fn handle_client(
                                     .entry(args[1].clone())
                                     .or_default()
                                     .push(StreamEntry { ms, seq, fields });
+                                notify_stream_waiters(&stream_waiters);
                                 bulk_string(&args[2])
                             }
                         }
@@ -546,6 +657,7 @@ fn main() {
     let lists: Lists = Arc::new(Mutex::new(HashMap::new()));
     let waiters: Waiters = Arc::new(Mutex::new(HashMap::new()));
     let streams: Streams = Arc::new(Mutex::new(HashMap::new()));
+    let stream_waiters: StreamWaiters = Arc::new(Mutex::new(Vec::new()));
     let listener = TcpListener::bind("127.0.0.1:6379").unwrap();
     for stream in listener.incoming() {
         match stream {
@@ -555,7 +667,10 @@ fn main() {
                 let lists = Arc::clone(&lists);
                 let waiters = Arc::clone(&waiters);
                 let streams = Arc::clone(&streams);
-                thread::spawn(move || handle_client(stream, store, lists, waiters, streams));
+                let stream_waiters = Arc::clone(&stream_waiters);
+                thread::spawn(move || {
+                    handle_client(stream, store, lists, waiters, streams, stream_waiters)
+                });
             }
             Err(e) => {
                 println!("error: {}", e);
