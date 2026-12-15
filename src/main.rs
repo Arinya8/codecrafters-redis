@@ -351,18 +351,15 @@ fn handle_client(
                                 None => None,
                             };
                             loop {
-                                let wait = match deadline {
+                                let woken = match deadline {
                                     Some(end) => {
                                         let now = Instant::now();
                                         if now >= end {
                                             break b"*-1\r\n".to_vec();
                                         }
-                                        end - now
+                                        rx.recv_timeout(end - now).is_ok()
                                     }
-                                    None => Duration::from_secs(3600),
-                                };
-                                let woken = match deadline {
-                                    Some(_) => rx.recv_timeout(wait).is_ok(),
+                                    // BLOCK 0: wait until an entry shows up, however long that takes.
                                     None => rx.recv().is_ok(),
                                 };
                                 if let Some(reply) = scan(keys, &bounds) {
