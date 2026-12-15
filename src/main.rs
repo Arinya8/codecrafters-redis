@@ -288,7 +288,19 @@ fn handle_client(
                     let ids = &args[4 + pairs..];
                     let mut bounds = Vec::with_capacity(pairs);
                     let mut bad_id = false;
-                    for id in ids {
+                    for (position, id) in ids.iter().enumerate() {
+                        // "$" means "only what arrives from now on", so it resolves to the
+                        // stream's newest ID at the moment the command is handled.
+                        if id == b"$" {
+                            let streams_guard = streams.lock().unwrap();
+                            let top = streams_guard
+                                .get(&keys[position])
+                                .and_then(|entries| entries.last())
+                                .map(|entry| (entry.ms, entry.seq))
+                                .unwrap_or((0, 0));
+                            bounds.push(top);
+                            continue;
+                        }
                         match parse_range_bound(id, false) {
                             Some(bound) => bounds.push(bound),
                             None => {
