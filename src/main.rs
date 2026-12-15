@@ -186,6 +186,28 @@ fn handle_client(
                         .insert(args[1].clone(), (args[2].clone(), expiry));
                     b"+OK\r\n".to_vec()
                 }
+                b"INCR" if args.len() == 2 => {
+                    let mut store = store.lock().unwrap();
+                    let expired = matches!(store.get(&args[1]), Some((_, Some(deadline))) if *deadline <= Instant::now());
+                    if expired {
+                        store.remove(&args[1]);
+                    }
+                    let current = store.get(&args[1]).map(|(value, expiry)| (value.clone(), *expiry));
+                    match current {
+                        Some((value, expiry)) => {
+                            match std::str::from_utf8(&value).ok().and_then(|text| text.parse::<i64>().ok()) {
+                                Some(number) => {
+                                    let next = number + 1;
+                                    // Keep any expiry the key already had.
+                                    store.insert(args[1].clone(), (next.to_string().into_bytes(), expiry));
+                                    format!(":{}\r\n", next).into_bytes()
+                                }
+                                None => b"-ERR value is not an integer or out of range\r\n".to_vec(),
+                            }
+                        }
+                        None => b"-ERR INCR on a missing key is not supported yet\r\n".to_vec(),
+                    }
+                }
                 b"GET" if args.len() >= 2 => {
                     let value = {
                         let mut map = store.lock().unwrap();
