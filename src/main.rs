@@ -196,12 +196,18 @@ fn handle_client(
                     match current {
                         Some((value, expiry)) => {
                             match std::str::from_utf8(&value).ok().and_then(|text| text.parse::<i64>().ok()) {
-                                Some(number) => {
-                                    let next = number + 1;
-                                    // Keep any expiry the key already had.
-                                    store.insert(args[1].clone(), (next.to_string().into_bytes(), expiry));
-                                    format!(":{}\r\n", next).into_bytes()
-                                }
+                                // Overflow is "out of range", the same error as a non-number.
+                                Some(number) => match number.checked_add(1) {
+                                    Some(next) => {
+                                        // Keep any expiry the key already had.
+                                        store.insert(
+                                            args[1].clone(),
+                                            (next.to_string().into_bytes(), expiry),
+                                        );
+                                        format!(":{}\r\n", next).into_bytes()
+                                    }
+                                    None => b"-ERR value is not an integer or out of range\r\n".to_vec(),
+                                },
                                 None => b"-ERR value is not an integer or out of range\r\n".to_vec(),
                             }
                         }
