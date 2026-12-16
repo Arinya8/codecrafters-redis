@@ -205,7 +205,11 @@ fn handle_client(
                                 None => b"-ERR value is not an integer or out of range\r\n".to_vec(),
                             }
                         }
-                        None => b"-ERR INCR on a missing key is not supported yet\r\n".to_vec(),
+                        None => {
+                            // A missing key starts counting at 1.
+                            store.insert(args[1].clone(), (b"1".to_vec(), None));
+                            b":1\r\n".to_vec()
+                        }
                     }
                 }
                 b"GET" if args.len() >= 2 => {
