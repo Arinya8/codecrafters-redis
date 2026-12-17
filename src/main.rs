@@ -149,6 +149,8 @@ fn handle_client(
     stream_waiters: StreamWaiters,
 ) {
     let mut pending: Vec<u8> = Vec::new();
+    // Whether this connection has an open transaction (MULTI seen, no EXEC yet).
+    let mut multi_open = false;
     let mut chunk = [0u8; 512];
     loop {
         match stream.read(&mut chunk) {
@@ -186,7 +188,15 @@ fn handle_client(
                         .insert(args[1].clone(), (args[2].clone(), expiry));
                     b"+OK\r\n".to_vec()
                 }
-                b"MULTI" if args.len() == 1 => b"+OK\r\n".to_vec(),
+                b"MULTI" if args.len() == 1 => {
+                    multi_open = true;
+                    b"+OK\r\n".to_vec()
+                }
+                // EXEC outside a transaction is an error; inside one it is
+                // implemented in a later stage.
+                b"EXEC" if args.len() == 1 && !multi_open => {
+                    b"-ERR EXEC without MULTI\r\n".to_vec()
+                }
                 b"INCR" if args.len() == 2 => {
                     let mut store = store.lock().unwrap();
                     let expired = matches!(store.get(&args[1]), Some((_, Some(deadline))) if *deadline <= Instant::now());
