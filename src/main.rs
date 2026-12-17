@@ -186,6 +186,7 @@ fn handle_client(
                         .insert(args[1].clone(), (args[2].clone(), expiry));
                     b"+OK\r\n".to_vec()
                 }
+                b"MULTI" if args.len() == 1 => b"+OK\r\n".to_vec(),
                 b"INCR" if args.len() == 2 => {
                     let mut store = store.lock().unwrap();
                     let expired = matches!(store.get(&args[1]), Some((_, Some(deadline))) if *deadline <= Instant::now());
