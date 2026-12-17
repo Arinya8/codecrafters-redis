@@ -192,10 +192,15 @@ fn handle_client(
                     multi_open = true;
                     b"+OK\r\n".to_vec()
                 }
-                // EXEC outside a transaction is an error; inside one it is
-                // implemented in a later stage.
-                b"EXEC" if args.len() == 1 && !multi_open => {
-                    b"-ERR EXEC without MULTI\r\n".to_vec()
+                // EXEC closes the transaction: an empty one just returns an empty
+                // array. Outside a transaction it is an error.
+                b"EXEC" if args.len() == 1 => {
+                    if multi_open {
+                        multi_open = false;
+                        b"*0\r\n".to_vec()
+                    } else {
+                        b"-ERR EXEC without MULTI\r\n".to_vec()
+                    }
                 }
                 b"INCR" if args.len() == 2 => {
                     let mut store = store.lock().unwrap();
