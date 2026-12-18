@@ -719,9 +719,11 @@ fn handle_client(
                     out
                 } else if name.as_slice() == b"MULTI" && args.len() == 1 {
                     b"+OK\r\n".to_vec()
-                } else if name.as_slice() == b"DISCARD" {
-                    // DISCARD is a later stage.
-                    dispatch(&args, &store, &lists, &waiters, &streams, &stream_waiters)
+                } else if name.as_slice() == b"DISCARD" && args.len() == 1 {
+                    // DISCARD throws away everything queued and closes the transaction.
+                    multi_open = false;
+                    queued.clear();
+                    b"+OK\r\n".to_vec()
                 } else {
                     // Inside a transaction a normal command is only queued: it
                     // answers QUEUED and leaves the data untouched.
@@ -730,6 +732,8 @@ fn handle_client(
                 }
             } else if name.as_slice() == b"EXEC" && args.len() == 1 {
                 b"-ERR EXEC without MULTI\r\n".to_vec()
+            } else if name.as_slice() == b"DISCARD" && args.len() == 1 {
+                b"-ERR DISCARD without MULTI\r\n".to_vec()
             } else if name.as_slice() == b"MULTI" && args.len() == 1 {
                 multi_open = true;
                 queued.clear();
