@@ -140,6 +140,543 @@ fn notify_stream_waiters(waiters: &Mutex<Vec<mpsc::Sender<()>>>) {
     parked.retain(|tx| tx.send(()).is_ok());
 }
 
+/// Run one command against the shared data and return the bytes to send back.
+fn dispatch(
+    args: &[Vec<u8>],
+    store: &Store,
+    lists: &Lists,
+    waiters: &Waiters,
+    streams: &Streams,
+    stream_waiters: &StreamWaiters,
+) -> Vec<u8> {
+    let name = args.first().map(|a| a.to_ascii_uppercase()).unwrap_or_default();
+        match name.as_slice() {
+        b"PING" => b"+PONG\r\n".to_vec(),
+        b"ECHO" if args.len() >= 2 => bulk_string(&args[1]),
+        b"SET" if args.len() >= 3 => {
+            let mut expiry = None;
+            let mut i = 3;
+            while i + 1 < args.len() {
+                let opt = args[i].to_ascii_uppercase();
+                let n = std::str::from_utf8(&args[i + 1])
+                    .ok()
+                    .and_then(|v| v.parse::<u64>().ok());
+                match (opt.as_slice(), n) {
+                    (b"PX", Some(ms)) => {
+                        expiry = Instant::now().checked_add(Duration::from_millis(ms))
+                    }
+                    (b"EX", Some(s)) => {
+                        expiry = Instant::now().checked_add(Duration::from_secs(s))
+                    }
+                    _ => {}
+                }
+                i += 2;
+            }
+            store
+                .lock()
+                .unwrap()
+                .insert(args[1].clone(), (args[2].clone(), expiry));
+            b"+OK\r\n".to_vec()
+        }
+        b"INCR" if args.len() == 2 => {
+            let mut store = store.lock().unwrap();
+            let expired = matches!(store.get(&args[1]), Some((_, Some(deadline))) if *deadline <= Instant::now());
+            if expired {
+                store.remove(&args[1]);
+            }
+            let current = store.get(&args[1]).map(|(value, expiry)| (value.clone(), *expiry));
+            match current {
+                Some((value, expiry)) => {
+                    match std::str::from_utf8(&value).ok().and_then(|text| text.parse::<i64>().ok()) {
+                        // Overflow is "out of range", the same error as a non-number.
+                        Some(number) => match number.checked_add(1) {
+                            Some(next) => {
+                                // Keep any expiry the key already had.
+                                store.insert(
+                                    args[1].clone(),
+                                    (next.to_string().into_bytes(), expiry),
+                                );
+                                format!(":{}\r\n", next).into_bytes()
+                            }
+                            None => b"-ERR value is not an integer or out of range\r\n".to_vec(),
+                        },
+                        None => b"-ERR value is not an integer or out of range\r\n".to_vec(),
+                    }
+                }
+                None => {
+                    // A missing key starts counting at 1.
+                    store.insert(args[1].clone(), (b"1".to_vec(), None));
+                    b":1\r\n".to_vec()
+                }
+            }
+        }
+        b"GET" if args.len() >= 2 => {
+            let value = {
+                let mut map = store.lock().unwrap();
+                match map.get(&args[1]) {
+                    Some((_, Some(t))) if *t <= Instant::now() => {
+                        map.remove(&args[1]);
+                        None
+                    }
+                    Some((v, _)) => Some(v.clone()),
+                    None => None,
+                }
+            };
+            match value {
+                Some(v) => bulk_string(&v),
+                None => b"$-1\r\n".to_vec(),
+            }
+        }
+        b"RPUSH" if args.len() >= 3 => {
+            let mut lists = lists.lock().unwrap();
+            let len = {
+                let list = lists.entry(args[1].clone()).or_default();
+                for item in &args[2..] {
+                    list.push(item.clone());
+                }
+                list.len()
+            };
+            let mut waiting = waiters.lock().unwrap();
+            serve_waiters(&mut lists, &mut waiting, &args[1]);
+            format!(":{}\r\n", len).into_bytes()
+        }
+        b"BLPOP" if args.len() == 3 => match parse_timeout(&args[2]) {
+            Some(seconds) if seconds >= 0.0 => {
+                let key = args[1].clone();
+                let mut lists_guard = lists.lock().unwrap();
+                let ready = match lists_guard.get_mut(&key) {
+                    Some(list) if !list.is_empty() => Some(list.remove(0)),
+                    _ => None,
+                };
+                if let Some(item) = ready {
+                    array(&[key, item])
+                } else {
+                    let (tx, rx) = mpsc::channel();
+                    {
+                        let mut waiting = waiters.lock().unwrap();
+                        waiting.entry(key.clone()).or_default().push_back(tx);
+                    }
+                    drop(lists_guard);
+                    let received = if seconds == 0.0 {
+                        rx.recv().ok()
+                    } else {
+                        rx.recv_timeout(Duration::from_secs_f64(seconds)).ok()
+                    };
+                    match received {
+                        Some(item) => array(&[key, item]),
+                        None => b"*-1\r\n".to_vec(),
+                    }
+                }
+            }
+            _ => b"-ERR timeout is not a float or out of range\r\n".to_vec(),
+        },
+        b"LPOP" if args.len() == 2 => {
+            let mut lists = lists.lock().unwrap();
+            let popped = lists
+                .get_mut(&args[1])
+                .and_then(|list| if list.is_empty() { None } else { Some(list.remove(0)) });
+            if popped.is_some() && lists.get(&args[1]).map(|l| l.is_empty()).unwrap_or(false) {
+                lists.remove(&args[1]);
+            }
+            match popped {
+                Some(item) => bulk_string(&item),
+                None => b"$-1\r\n".to_vec(),
+            }
+        }
+        b"LPOP" if args.len() == 3 => match parse_int(&args[2]) {
+            Some(count) if count >= 0 => {
+                let mut lists = lists.lock().unwrap();
+                let removed: Vec<Vec<u8>> = match lists.get_mut(&args[1]) {
+                    Some(list) => {
+                        let take = (count as usize).min(list.len());
+                        list.drain(..take).collect()
+                    }
+                    None => Vec::new(),
+                };
+                if lists.get(&args[1]).map(|l| l.is_empty()).unwrap_or(false) {
+                    lists.remove(&args[1]);
+                }
+                array(&removed)
+            }
+            _ => b"-ERR value is not an integer or out of range\r\n".to_vec(),
+        },
+        b"XREAD"
+            if args.len() >= 6
+                && args[1].eq_ignore_ascii_case(b"BLOCK")
+                && args[3].eq_ignore_ascii_case(b"STREAMS")
+                && (args.len() - 4) % 2 == 0 =>
+        {
+            let timeout = parse_int(&args[2]).filter(|ms| *ms >= 0);
+            let pairs = (args.len() - 4) / 2;
+            let keys = &args[4..4 + pairs];
+            let ids = &args[4 + pairs..];
+            let mut bounds = Vec::with_capacity(pairs);
+            let mut bad_id = false;
+            for (position, id) in ids.iter().enumerate() {
+                // "$" means "only what arrives from now on", so it resolves to the
+                // stream's newest ID at the moment the command is handled.
+                if id == b"$" {
+                    let streams_guard = streams.lock().unwrap();
+                    let top = streams_guard
+                        .get(&keys[position])
+                        .and_then(|entries| entries.last())
+                        .map(|entry| (entry.ms, entry.seq))
+                        .unwrap_or((0, 0));
+                    bounds.push(top);
+                    continue;
+                }
+                match parse_range_bound(id, false) {
+                    Some(bound) => bounds.push(bound),
+                    None => {
+                        bad_id = true;
+                        break;
+                    }
+                }
+            }
+            if timeout.is_none() || bad_id {
+                b"-ERR invalid BLOCK argument\r\n".to_vec()
+            } else {
+                let scan = |keys: &[Vec<u8>], bounds: &[(u64, u64)]| -> Option<Vec<u8>> {
+                    let streams_guard = streams.lock().unwrap();
+                    let mut found: Vec<(&Vec<u8>, Vec<&StreamEntry>)> = Vec::new();
+                    for (key, after) in keys.iter().zip(bounds.iter()) {
+                        let matching: Vec<&StreamEntry> = streams_guard
+                            .get(key)
+                            .map(|entries| {
+                                entries.iter().filter(|e| (e.ms, e.seq) > *after).collect()
+                            })
+                            .unwrap_or_default();
+                        if !matching.is_empty() {
+                            found.push((key, matching));
+                        }
+                    }
+                    if found.is_empty() {
+                        None
+                    } else {
+                        let mut reply = Vec::new();
+                        reply.extend_from_slice(format!("*{}\r\n", found.len()).as_bytes());
+                        for (key, matching) in found {
+                            reply.extend_from_slice(b"*2\r\n");
+                            reply.extend_from_slice(&bulk_string(key));
+                            reply.extend_from_slice(format!("*{}\r\n", matching.len()).as_bytes());
+                            for entry in matching {
+                                reply.extend_from_slice(b"*2\r\n");
+                                reply.extend_from_slice(
+                                    &bulk_string(format!("{}-{}", entry.ms, entry.seq).as_bytes()),
+                                );
+                                reply.extend_from_slice(
+                                    format!("*{}\r\n", entry.fields.len() * 2).as_bytes(),
+                                );
+                                for (field, value) in &entry.fields {
+                                    reply.extend_from_slice(&bulk_string(field));
+                                    reply.extend_from_slice(&bulk_string(value));
+                                }
+                            }
+                        }
+                        Some(reply)
+                    }
+                };
+                if let Some(reply) = scan(keys, &bounds) {
+                    reply
+                } else {
+                    let (tx, rx) = mpsc::channel();
+                    stream_waiters.lock().unwrap().push(tx);
+                    let deadline = match timeout {
+                        Some(0) => None,
+                        Some(ms) => Some(Instant::now() + Duration::from_millis(ms as u64)),
+                        None => None,
+                    };
+                    loop {
+                        let woken = match deadline {
+                            Some(end) => {
+                                let now = Instant::now();
+                                if now >= end {
+                                    break b"*-1\r\n".to_vec();
+                                }
+                                rx.recv_timeout(end - now).is_ok()
+                            }
+                            // BLOCK 0: wait until an entry shows up, however long that takes.
+                            None => rx.recv().is_ok(),
+                        };
+                        if let Some(reply) = scan(keys, &bounds) {
+                            break reply;
+                        }
+                        if !woken {
+                            break b"*-1\r\n".to_vec();
+                        }
+                    }
+                }
+            }
+        }
+        b"XREAD"
+            if args.len() >= 4
+                && (args.len() - 2) % 2 == 0
+                && args[1].eq_ignore_ascii_case(b"STREAMS") =>
+        {
+            let pairs = (args.len() - 2) / 2;
+            let keys = &args[2..2 + pairs];
+            let ids = &args[2 + pairs..];
+            let mut bounds = Vec::with_capacity(pairs);
+            let mut bad_id = false;
+            for id in ids {
+                match parse_range_bound(id, false) {
+                    Some(bound) => bounds.push(bound),
+                    None => {
+                        bad_id = true;
+                        break;
+                    }
+                }
+            }
+            if bad_id {
+                b"-ERR invalid stream ID\r\n".to_vec()
+            } else {
+                let streams_guard = streams.lock().unwrap();
+                // XREAD is exclusive: only entries newer than the given ID.
+                // Streams with nothing new are left out of the reply.
+                let mut found: Vec<(&Vec<u8>, Vec<&StreamEntry>)> = Vec::new();
+                for (key, after) in keys.iter().zip(bounds.iter()) {
+                    let matching: Vec<&StreamEntry> = streams_guard
+                        .get(key)
+                        .map(|entries| {
+                            entries.iter().filter(|e| (e.ms, e.seq) > *after).collect()
+                        })
+                        .unwrap_or_default();
+                    if !matching.is_empty() {
+                        found.push((key, matching));
+                    }
+                }
+                if found.is_empty() {
+                    b"*-1\r\n".to_vec()
+                } else {
+                    let mut reply = Vec::new();
+                    reply.extend_from_slice(format!("*{}\r\n", found.len()).as_bytes());
+                    for (key, matching) in found {
+                        reply.extend_from_slice(b"*2\r\n");
+                        reply.extend_from_slice(&bulk_string(key));
+                        reply.extend_from_slice(format!("*{}\r\n", matching.len()).as_bytes());
+                        for entry in matching {
+                            reply.extend_from_slice(b"*2\r\n");
+                            reply.extend_from_slice(
+                                &bulk_string(format!("{}-{}", entry.ms, entry.seq).as_bytes()),
+                            );
+                            reply.extend_from_slice(
+                                format!("*{}\r\n", entry.fields.len() * 2).as_bytes(),
+                            );
+                            for (field, value) in &entry.fields {
+                                reply.extend_from_slice(&bulk_string(field));
+                                reply.extend_from_slice(&bulk_string(value));
+                            }
+                        }
+                    }
+                    reply
+                }
+            }
+        }
+        b"XRANGE" if args.len() == 4 => {
+            match (
+                parse_range_bound(&args[2], false),
+                parse_range_bound(&args[3], true),
+            ) {
+                (Some(start), Some(end)) => {
+                    let streams_guard = streams.lock().unwrap();
+                    let mut reply = Vec::new();
+                    let matching: Vec<&StreamEntry> = streams_guard
+                        .get(&args[1])
+                        .map(|entries| {
+                            entries
+                                .iter()
+                                .filter(|e| (e.ms, e.seq) >= start && (e.ms, e.seq) <= end)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    reply.extend_from_slice(format!("*{}\r\n", matching.len()).as_bytes());
+                    for entry in matching {
+                        reply.extend_from_slice(b"*2\r\n");
+                        reply.extend_from_slice(
+                            &bulk_string(format!("{}-{}", entry.ms, entry.seq).as_bytes()),
+                        );
+                        reply.extend_from_slice(
+                            format!("*{}\r\n", entry.fields.len() * 2).as_bytes(),
+                        );
+                        for (field, value) in &entry.fields {
+                            reply.extend_from_slice(&bulk_string(field));
+                            reply.extend_from_slice(&bulk_string(value));
+                        }
+                    }
+                    reply
+                }
+                _ => b"-ERR invalid stream ID\r\n".to_vec(),
+            }
+        }
+        b"XADD" if args.len() >= 5 && args.len() % 2 == 1 && args[2] == b"*" => {
+            let mut streams_guard = streams.lock().unwrap();
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|since_epoch| since_epoch.as_millis() as u64)
+                .unwrap_or(0);
+            // Use the wall clock, unless the stream is already ahead of it, and
+            // bump the sequence when that millisecond is already taken.
+            let (ms, seq) = match streams_guard.get(&args[1]).and_then(|e| e.last()) {
+                Some(top) if top.ms >= now_ms => (top.ms, top.seq + 1),
+                _ => (now_ms, 0),
+            };
+            let fields: Vec<(Vec<u8>, Vec<u8>)> = args[3..]
+                .chunks(2)
+                .map(|pair| (pair[0].clone(), pair[1].clone()))
+                .collect();
+            streams_guard
+                .entry(args[1].clone())
+                .or_default()
+                .push(StreamEntry { ms, seq, fields });
+            notify_stream_waiters(&stream_waiters);
+            bulk_string(format!("{}-{}", ms, seq).as_bytes())
+        }
+        b"XADD" if args.len() >= 5 && args.len() % 2 == 1 && args[2].ends_with(b"-*") => {
+            let ms_part = &args[2][..args[2].len() - 2];
+            match std::str::from_utf8(ms_part).ok().and_then(|t| t.parse::<u64>().ok()) {
+                Some(ms) => {
+                    let mut streams_guard = streams.lock().unwrap();
+                    let (usable, seq) = match streams_guard.get(&args[1]) {
+                        Some(entries) => {
+                            let top_ms = entries.last().map(|e| e.ms).unwrap_or(0);
+                            let usable = entries.is_empty() || ms >= top_ms;
+                            // Continue the sequence for this millisecond, or start
+                            // it: 1 when the time part is 0, 0 otherwise.
+                            let next = entries
+                                .iter()
+                                .filter(|e| e.ms == ms)
+                                .map(|e| e.seq)
+                                .max()
+                                .map(|last| last + 1)
+                                .unwrap_or(if ms == 0 { 1 } else { 0 });
+                            (usable, next)
+                        }
+                        None => (true, if ms == 0 { 1 } else { 0 }),
+                    };
+                    if !usable {
+                        b"-ERR The ID specified in XADD is equal or smaller than the target stream top item\r\n".to_vec()
+                    } else {
+                        let fields: Vec<(Vec<u8>, Vec<u8>)> = args[3..]
+                            .chunks(2)
+                            .map(|pair| (pair[0].clone(), pair[1].clone()))
+                            .collect();
+                        streams_guard
+                            .entry(args[1].clone())
+                            .or_default()
+                            .push(StreamEntry { ms, seq, fields });
+                        notify_stream_waiters(&stream_waiters);
+                        bulk_string(format!("{}-{}", ms, seq).as_bytes())
+                    }
+                }
+                None => b"-ERR invalid stream ID\r\n".to_vec(),
+            }
+        }
+        b"XADD" if args.len() >= 5 && args.len() % 2 == 1 => {
+            match parse_stream_id(&args[2]) {
+                Some((0, 0)) => {
+                    b"-ERR The ID specified in XADD must be greater than 0-0\r\n".to_vec()
+                }
+                Some((ms, seq)) => {
+                    let mut streams_guard = streams.lock().unwrap();
+                    // A new entry's ID has to beat the newest one already in the stream.
+                    let newer_than_top = match streams_guard.get(&args[1]).and_then(|e| e.last()) {
+                        Some(top) => ms > top.ms || (ms == top.ms && seq > top.seq),
+                        None => true,
+                    };
+                    if !newer_than_top {
+                        b"-ERR The ID specified in XADD is equal or smaller than the target stream top item\r\n".to_vec()
+                    } else {
+                        let fields: Vec<(Vec<u8>, Vec<u8>)> = args[3..]
+                            .chunks(2)
+                            .map(|pair| (pair[0].clone(), pair[1].clone()))
+                            .collect();
+                        streams_guard
+                            .entry(args[1].clone())
+                            .or_default()
+                            .push(StreamEntry { ms, seq, fields });
+                        notify_stream_waiters(&stream_waiters);
+                        bulk_string(&args[2])
+                    }
+                }
+                None => b"-ERR invalid stream ID\r\n".to_vec(),
+            }
+        }
+        b"TYPE" if args.len() == 2 => {
+            let is_string = {
+                let mut store = store.lock().unwrap();
+                match store.get(&args[1]) {
+                    Some((_, Some(deadline))) if *deadline <= Instant::now() => {
+                        store.remove(&args[1]);
+                        false
+                    }
+                    Some(_) => true,
+                    None => false,
+                }
+            };
+            if is_string {
+                b"+string\r\n".to_vec()
+            } else if lists
+                .lock()
+                .unwrap()
+                .get(&args[1])
+                .map(|list| !list.is_empty())
+                .unwrap_or(false)
+            {
+                b"+list\r\n".to_vec()
+            } else if streams.lock().unwrap().contains_key(&args[1]) {
+                b"+stream\r\n".to_vec()
+            } else {
+                b"+none\r\n".to_vec()
+            }
+        }
+        b"LLEN" if args.len() == 2 => {
+            let lists = lists.lock().unwrap();
+            let len = lists.get(&args[1]).map(|l| l.len()).unwrap_or(0);
+            format!(":{}\r\n", len).into_bytes()
+        }
+        b"LPUSH" if args.len() >= 3 => {
+            let mut lists = lists.lock().unwrap();
+            let len = {
+                let list = lists.entry(args[1].clone()).or_default();
+                for item in &args[2..] {
+                    list.insert(0, item.clone());
+                }
+                list.len()
+            };
+            let mut waiting = waiters.lock().unwrap();
+            serve_waiters(&mut lists, &mut waiting, &args[1]);
+            format!(":{}\r\n", len).into_bytes()
+        }
+        b"LRANGE" if args.len() == 4 => {
+            match (parse_int(&args[2]), parse_int(&args[3])) {
+                (Some(start), Some(stop)) => {
+                    let lists = lists.lock().unwrap();
+                    let selected: Vec<Vec<u8>> = match lists.get(&args[1]) {
+                        Some(list) => {
+                            let len = list.len() as i64;
+                            // Negative indexes count from the end; one that falls before
+                            // the first element is treated as index 0.
+                            let resolve = |i: i64| if i < 0 { (len + i).max(0) } else { i };
+                            let start = resolve(start);
+                            let stop = resolve(stop);
+                            if start < len && start <= stop {
+                                let end = stop.min(len - 1);
+                                list[start as usize..=end as usize].to_vec()
+                            } else {
+                                Vec::new()
+                            }
+                        }
+                        None => Vec::new(),
+                    };
+                    array(&selected)
+                }
+                _ => b"-ERR value is not an integer or out of range\r\n".to_vec(),
+            }
+        }
+        _ => b"-ERR unknown command\r\n".to_vec(),
+        }
+}
+
 fn handle_client(
     mut stream: TcpStream,
     store: Store,
@@ -162,556 +699,43 @@ fn handle_client(
         while let Some((args, used)) = parse_command(&pending) {
             pending.drain(..used);
             let name = args.first().map(|a| a.to_ascii_uppercase()).unwrap_or_default();
-            // Inside a transaction every command except the transaction ones is
-            // only queued: it answers QUEUED and leaves the data untouched.
-            let is_transaction_command = name.as_slice() == b"MULTI"
-                || name.as_slice() == b"EXEC"
-                || name.as_slice() == b"DISCARD";
-            let reply: Vec<u8> = if multi_open && !is_transaction_command {
-                queued.push(args.clone());
-                b"+QUEUED\r\n".to_vec()
+            let reply: Vec<u8> = if multi_open {
+                if name.as_slice() == b"EXEC" && args.len() == 1 {
+                    // EXEC runs every queued command in order and answers with
+                    // the array of their replies.
+                    multi_open = false;
+                    let queued_commands = std::mem::take(&mut queued);
+                    let mut out = format!("*{}\r\n", queued_commands.len()).into_bytes();
+                    for command in &queued_commands {
+                        out.extend_from_slice(&dispatch(
+                            command,
+                            &store,
+                            &lists,
+                            &waiters,
+                            &streams,
+                            &stream_waiters,
+                        ));
+                    }
+                    out
+                } else if name.as_slice() == b"MULTI" && args.len() == 1 {
+                    b"+OK\r\n".to_vec()
+                } else if name.as_slice() == b"DISCARD" {
+                    // DISCARD is a later stage.
+                    dispatch(&args, &store, &lists, &waiters, &streams, &stream_waiters)
+                } else {
+                    // Inside a transaction a normal command is only queued: it
+                    // answers QUEUED and leaves the data untouched.
+                    queued.push(args.clone());
+                    b"+QUEUED\r\n".to_vec()
+                }
+            } else if name.as_slice() == b"EXEC" && args.len() == 1 {
+                b"-ERR EXEC without MULTI\r\n".to_vec()
+            } else if name.as_slice() == b"MULTI" && args.len() == 1 {
+                multi_open = true;
+                queued.clear();
+                b"+OK\r\n".to_vec()
             } else {
-                match name.as_slice() {
-                b"PING" => b"+PONG\r\n".to_vec(),
-                b"ECHO" if args.len() >= 2 => bulk_string(&args[1]),
-                b"SET" if args.len() >= 3 => {
-                    let mut expiry = None;
-                    let mut i = 3;
-                    while i + 1 < args.len() {
-                        let opt = args[i].to_ascii_uppercase();
-                        let n = std::str::from_utf8(&args[i + 1])
-                            .ok()
-                            .and_then(|v| v.parse::<u64>().ok());
-                        match (opt.as_slice(), n) {
-                            (b"PX", Some(ms)) => {
-                                expiry = Instant::now().checked_add(Duration::from_millis(ms))
-                            }
-                            (b"EX", Some(s)) => {
-                                expiry = Instant::now().checked_add(Duration::from_secs(s))
-                            }
-                            _ => {}
-                        }
-                        i += 2;
-                    }
-                    store
-                        .lock()
-                        .unwrap()
-                        .insert(args[1].clone(), (args[2].clone(), expiry));
-                    b"+OK\r\n".to_vec()
-                }
-                b"MULTI" if args.len() == 1 => {
-                    multi_open = true;
-                    b"+OK\r\n".to_vec()
-                }
-                // EXEC closes the transaction: an empty one just returns an empty
-                // array. Outside a transaction it is an error.
-                b"EXEC" if args.len() == 1 => {
-                    if multi_open {
-                        multi_open = false;
-                        // Running the queued commands comes in a later stage.
-                        queued.clear();
-                        b"*0\r\n".to_vec()
-                    } else {
-                        b"-ERR EXEC without MULTI\r\n".to_vec()
-                    }
-                }
-                b"INCR" if args.len() == 2 => {
-                    let mut store = store.lock().unwrap();
-                    let expired = matches!(store.get(&args[1]), Some((_, Some(deadline))) if *deadline <= Instant::now());
-                    if expired {
-                        store.remove(&args[1]);
-                    }
-                    let current = store.get(&args[1]).map(|(value, expiry)| (value.clone(), *expiry));
-                    match current {
-                        Some((value, expiry)) => {
-                            match std::str::from_utf8(&value).ok().and_then(|text| text.parse::<i64>().ok()) {
-                                // Overflow is "out of range", the same error as a non-number.
-                                Some(number) => match number.checked_add(1) {
-                                    Some(next) => {
-                                        // Keep any expiry the key already had.
-                                        store.insert(
-                                            args[1].clone(),
-                                            (next.to_string().into_bytes(), expiry),
-                                        );
-                                        format!(":{}\r\n", next).into_bytes()
-                                    }
-                                    None => b"-ERR value is not an integer or out of range\r\n".to_vec(),
-                                },
-                                None => b"-ERR value is not an integer or out of range\r\n".to_vec(),
-                            }
-                        }
-                        None => {
-                            // A missing key starts counting at 1.
-                            store.insert(args[1].clone(), (b"1".to_vec(), None));
-                            b":1\r\n".to_vec()
-                        }
-                    }
-                }
-                b"GET" if args.len() >= 2 => {
-                    let value = {
-                        let mut map = store.lock().unwrap();
-                        match map.get(&args[1]) {
-                            Some((_, Some(t))) if *t <= Instant::now() => {
-                                map.remove(&args[1]);
-                                None
-                            }
-                            Some((v, _)) => Some(v.clone()),
-                            None => None,
-                        }
-                    };
-                    match value {
-                        Some(v) => bulk_string(&v),
-                        None => b"$-1\r\n".to_vec(),
-                    }
-                }
-                b"RPUSH" if args.len() >= 3 => {
-                    let mut lists = lists.lock().unwrap();
-                    let len = {
-                        let list = lists.entry(args[1].clone()).or_default();
-                        for item in &args[2..] {
-                            list.push(item.clone());
-                        }
-                        list.len()
-                    };
-                    let mut waiting = waiters.lock().unwrap();
-                    serve_waiters(&mut lists, &mut waiting, &args[1]);
-                    format!(":{}\r\n", len).into_bytes()
-                }
-                b"BLPOP" if args.len() == 3 => match parse_timeout(&args[2]) {
-                    Some(seconds) if seconds >= 0.0 => {
-                        let key = args[1].clone();
-                        let mut lists_guard = lists.lock().unwrap();
-                        let ready = match lists_guard.get_mut(&key) {
-                            Some(list) if !list.is_empty() => Some(list.remove(0)),
-                            _ => None,
-                        };
-                        if let Some(item) = ready {
-                            array(&[key, item])
-                        } else {
-                            let (tx, rx) = mpsc::channel();
-                            {
-                                let mut waiting = waiters.lock().unwrap();
-                                waiting.entry(key.clone()).or_default().push_back(tx);
-                            }
-                            drop(lists_guard);
-                            let received = if seconds == 0.0 {
-                                rx.recv().ok()
-                            } else {
-                                rx.recv_timeout(Duration::from_secs_f64(seconds)).ok()
-                            };
-                            match received {
-                                Some(item) => array(&[key, item]),
-                                None => b"*-1\r\n".to_vec(),
-                            }
-                        }
-                    }
-                    _ => b"-ERR timeout is not a float or out of range\r\n".to_vec(),
-                },
-                b"LPOP" if args.len() == 2 => {
-                    let mut lists = lists.lock().unwrap();
-                    let popped = lists
-                        .get_mut(&args[1])
-                        .and_then(|list| if list.is_empty() { None } else { Some(list.remove(0)) });
-                    if popped.is_some() && lists.get(&args[1]).map(|l| l.is_empty()).unwrap_or(false) {
-                        lists.remove(&args[1]);
-                    }
-                    match popped {
-                        Some(item) => bulk_string(&item),
-                        None => b"$-1\r\n".to_vec(),
-                    }
-                }
-                b"LPOP" if args.len() == 3 => match parse_int(&args[2]) {
-                    Some(count) if count >= 0 => {
-                        let mut lists = lists.lock().unwrap();
-                        let removed: Vec<Vec<u8>> = match lists.get_mut(&args[1]) {
-                            Some(list) => {
-                                let take = (count as usize).min(list.len());
-                                list.drain(..take).collect()
-                            }
-                            None => Vec::new(),
-                        };
-                        if lists.get(&args[1]).map(|l| l.is_empty()).unwrap_or(false) {
-                            lists.remove(&args[1]);
-                        }
-                        array(&removed)
-                    }
-                    _ => b"-ERR value is not an integer or out of range\r\n".to_vec(),
-                },
-                b"XREAD"
-                    if args.len() >= 6
-                        && args[1].eq_ignore_ascii_case(b"BLOCK")
-                        && args[3].eq_ignore_ascii_case(b"STREAMS")
-                        && (args.len() - 4) % 2 == 0 =>
-                {
-                    let timeout = parse_int(&args[2]).filter(|ms| *ms >= 0);
-                    let pairs = (args.len() - 4) / 2;
-                    let keys = &args[4..4 + pairs];
-                    let ids = &args[4 + pairs..];
-                    let mut bounds = Vec::with_capacity(pairs);
-                    let mut bad_id = false;
-                    for (position, id) in ids.iter().enumerate() {
-                        // "$" means "only what arrives from now on", so it resolves to the
-                        // stream's newest ID at the moment the command is handled.
-                        if id == b"$" {
-                            let streams_guard = streams.lock().unwrap();
-                            let top = streams_guard
-                                .get(&keys[position])
-                                .and_then(|entries| entries.last())
-                                .map(|entry| (entry.ms, entry.seq))
-                                .unwrap_or((0, 0));
-                            bounds.push(top);
-                            continue;
-                        }
-                        match parse_range_bound(id, false) {
-                            Some(bound) => bounds.push(bound),
-                            None => {
-                                bad_id = true;
-                                break;
-                            }
-                        }
-                    }
-                    if timeout.is_none() || bad_id {
-                        b"-ERR invalid BLOCK argument\r\n".to_vec()
-                    } else {
-                        let scan = |keys: &[Vec<u8>], bounds: &[(u64, u64)]| -> Option<Vec<u8>> {
-                            let streams_guard = streams.lock().unwrap();
-                            let mut found: Vec<(&Vec<u8>, Vec<&StreamEntry>)> = Vec::new();
-                            for (key, after) in keys.iter().zip(bounds.iter()) {
-                                let matching: Vec<&StreamEntry> = streams_guard
-                                    .get(key)
-                                    .map(|entries| {
-                                        entries.iter().filter(|e| (e.ms, e.seq) > *after).collect()
-                                    })
-                                    .unwrap_or_default();
-                                if !matching.is_empty() {
-                                    found.push((key, matching));
-                                }
-                            }
-                            if found.is_empty() {
-                                None
-                            } else {
-                                let mut reply = Vec::new();
-                                reply.extend_from_slice(format!("*{}\r\n", found.len()).as_bytes());
-                                for (key, matching) in found {
-                                    reply.extend_from_slice(b"*2\r\n");
-                                    reply.extend_from_slice(&bulk_string(key));
-                                    reply.extend_from_slice(format!("*{}\r\n", matching.len()).as_bytes());
-                                    for entry in matching {
-                                        reply.extend_from_slice(b"*2\r\n");
-                                        reply.extend_from_slice(
-                                            &bulk_string(format!("{}-{}", entry.ms, entry.seq).as_bytes()),
-                                        );
-                                        reply.extend_from_slice(
-                                            format!("*{}\r\n", entry.fields.len() * 2).as_bytes(),
-                                        );
-                                        for (field, value) in &entry.fields {
-                                            reply.extend_from_slice(&bulk_string(field));
-                                            reply.extend_from_slice(&bulk_string(value));
-                                        }
-                                    }
-                                }
-                                Some(reply)
-                            }
-                        };
-                        if let Some(reply) = scan(keys, &bounds) {
-                            reply
-                        } else {
-                            let (tx, rx) = mpsc::channel();
-                            stream_waiters.lock().unwrap().push(tx);
-                            let deadline = match timeout {
-                                Some(0) => None,
-                                Some(ms) => Some(Instant::now() + Duration::from_millis(ms as u64)),
-                                None => None,
-                            };
-                            loop {
-                                let woken = match deadline {
-                                    Some(end) => {
-                                        let now = Instant::now();
-                                        if now >= end {
-                                            break b"*-1\r\n".to_vec();
-                                        }
-                                        rx.recv_timeout(end - now).is_ok()
-                                    }
-                                    // BLOCK 0: wait until an entry shows up, however long that takes.
-                                    None => rx.recv().is_ok(),
-                                };
-                                if let Some(reply) = scan(keys, &bounds) {
-                                    break reply;
-                                }
-                                if !woken {
-                                    break b"*-1\r\n".to_vec();
-                                }
-                            }
-                        }
-                    }
-                }
-                b"XREAD"
-                    if args.len() >= 4
-                        && (args.len() - 2) % 2 == 0
-                        && args[1].eq_ignore_ascii_case(b"STREAMS") =>
-                {
-                    let pairs = (args.len() - 2) / 2;
-                    let keys = &args[2..2 + pairs];
-                    let ids = &args[2 + pairs..];
-                    let mut bounds = Vec::with_capacity(pairs);
-                    let mut bad_id = false;
-                    for id in ids {
-                        match parse_range_bound(id, false) {
-                            Some(bound) => bounds.push(bound),
-                            None => {
-                                bad_id = true;
-                                break;
-                            }
-                        }
-                    }
-                    if bad_id {
-                        b"-ERR invalid stream ID\r\n".to_vec()
-                    } else {
-                        let streams_guard = streams.lock().unwrap();
-                        // XREAD is exclusive: only entries newer than the given ID.
-                        // Streams with nothing new are left out of the reply.
-                        let mut found: Vec<(&Vec<u8>, Vec<&StreamEntry>)> = Vec::new();
-                        for (key, after) in keys.iter().zip(bounds.iter()) {
-                            let matching: Vec<&StreamEntry> = streams_guard
-                                .get(key)
-                                .map(|entries| {
-                                    entries.iter().filter(|e| (e.ms, e.seq) > *after).collect()
-                                })
-                                .unwrap_or_default();
-                            if !matching.is_empty() {
-                                found.push((key, matching));
-                            }
-                        }
-                        if found.is_empty() {
-                            b"*-1\r\n".to_vec()
-                        } else {
-                            let mut reply = Vec::new();
-                            reply.extend_from_slice(format!("*{}\r\n", found.len()).as_bytes());
-                            for (key, matching) in found {
-                                reply.extend_from_slice(b"*2\r\n");
-                                reply.extend_from_slice(&bulk_string(key));
-                                reply.extend_from_slice(format!("*{}\r\n", matching.len()).as_bytes());
-                                for entry in matching {
-                                    reply.extend_from_slice(b"*2\r\n");
-                                    reply.extend_from_slice(
-                                        &bulk_string(format!("{}-{}", entry.ms, entry.seq).as_bytes()),
-                                    );
-                                    reply.extend_from_slice(
-                                        format!("*{}\r\n", entry.fields.len() * 2).as_bytes(),
-                                    );
-                                    for (field, value) in &entry.fields {
-                                        reply.extend_from_slice(&bulk_string(field));
-                                        reply.extend_from_slice(&bulk_string(value));
-                                    }
-                                }
-                            }
-                            reply
-                        }
-                    }
-                }
-                b"XRANGE" if args.len() == 4 => {
-                    match (
-                        parse_range_bound(&args[2], false),
-                        parse_range_bound(&args[3], true),
-                    ) {
-                        (Some(start), Some(end)) => {
-                            let streams_guard = streams.lock().unwrap();
-                            let mut reply = Vec::new();
-                            let matching: Vec<&StreamEntry> = streams_guard
-                                .get(&args[1])
-                                .map(|entries| {
-                                    entries
-                                        .iter()
-                                        .filter(|e| (e.ms, e.seq) >= start && (e.ms, e.seq) <= end)
-                                        .collect()
-                                })
-                                .unwrap_or_default();
-                            reply.extend_from_slice(format!("*{}\r\n", matching.len()).as_bytes());
-                            for entry in matching {
-                                reply.extend_from_slice(b"*2\r\n");
-                                reply.extend_from_slice(
-                                    &bulk_string(format!("{}-{}", entry.ms, entry.seq).as_bytes()),
-                                );
-                                reply.extend_from_slice(
-                                    format!("*{}\r\n", entry.fields.len() * 2).as_bytes(),
-                                );
-                                for (field, value) in &entry.fields {
-                                    reply.extend_from_slice(&bulk_string(field));
-                                    reply.extend_from_slice(&bulk_string(value));
-                                }
-                            }
-                            reply
-                        }
-                        _ => b"-ERR invalid stream ID\r\n".to_vec(),
-                    }
-                }
-                b"XADD" if args.len() >= 5 && args.len() % 2 == 1 && args[2] == b"*" => {
-                    let mut streams_guard = streams.lock().unwrap();
-                    let now_ms = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|since_epoch| since_epoch.as_millis() as u64)
-                        .unwrap_or(0);
-                    // Use the wall clock, unless the stream is already ahead of it, and
-                    // bump the sequence when that millisecond is already taken.
-                    let (ms, seq) = match streams_guard.get(&args[1]).and_then(|e| e.last()) {
-                        Some(top) if top.ms >= now_ms => (top.ms, top.seq + 1),
-                        _ => (now_ms, 0),
-                    };
-                    let fields: Vec<(Vec<u8>, Vec<u8>)> = args[3..]
-                        .chunks(2)
-                        .map(|pair| (pair[0].clone(), pair[1].clone()))
-                        .collect();
-                    streams_guard
-                        .entry(args[1].clone())
-                        .or_default()
-                        .push(StreamEntry { ms, seq, fields });
-                    notify_stream_waiters(&stream_waiters);
-                    bulk_string(format!("{}-{}", ms, seq).as_bytes())
-                }
-                b"XADD" if args.len() >= 5 && args.len() % 2 == 1 && args[2].ends_with(b"-*") => {
-                    let ms_part = &args[2][..args[2].len() - 2];
-                    match std::str::from_utf8(ms_part).ok().and_then(|t| t.parse::<u64>().ok()) {
-                        Some(ms) => {
-                            let mut streams_guard = streams.lock().unwrap();
-                            let (usable, seq) = match streams_guard.get(&args[1]) {
-                                Some(entries) => {
-                                    let top_ms = entries.last().map(|e| e.ms).unwrap_or(0);
-                                    let usable = entries.is_empty() || ms >= top_ms;
-                                    // Continue the sequence for this millisecond, or start
-                                    // it: 1 when the time part is 0, 0 otherwise.
-                                    let next = entries
-                                        .iter()
-                                        .filter(|e| e.ms == ms)
-                                        .map(|e| e.seq)
-                                        .max()
-                                        .map(|last| last + 1)
-                                        .unwrap_or(if ms == 0 { 1 } else { 0 });
-                                    (usable, next)
-                                }
-                                None => (true, if ms == 0 { 1 } else { 0 }),
-                            };
-                            if !usable {
-                                b"-ERR The ID specified in XADD is equal or smaller than the target stream top item\r\n".to_vec()
-                            } else {
-                                let fields: Vec<(Vec<u8>, Vec<u8>)> = args[3..]
-                                    .chunks(2)
-                                    .map(|pair| (pair[0].clone(), pair[1].clone()))
-                                    .collect();
-                                streams_guard
-                                    .entry(args[1].clone())
-                                    .or_default()
-                                    .push(StreamEntry { ms, seq, fields });
-                                notify_stream_waiters(&stream_waiters);
-                                bulk_string(format!("{}-{}", ms, seq).as_bytes())
-                            }
-                        }
-                        None => b"-ERR invalid stream ID\r\n".to_vec(),
-                    }
-                }
-                b"XADD" if args.len() >= 5 && args.len() % 2 == 1 => {
-                    match parse_stream_id(&args[2]) {
-                        Some((0, 0)) => {
-                            b"-ERR The ID specified in XADD must be greater than 0-0\r\n".to_vec()
-                        }
-                        Some((ms, seq)) => {
-                            let mut streams_guard = streams.lock().unwrap();
-                            // A new entry's ID has to beat the newest one already in the stream.
-                            let newer_than_top = match streams_guard.get(&args[1]).and_then(|e| e.last()) {
-                                Some(top) => ms > top.ms || (ms == top.ms && seq > top.seq),
-                                None => true,
-                            };
-                            if !newer_than_top {
-                                b"-ERR The ID specified in XADD is equal or smaller than the target stream top item\r\n".to_vec()
-                            } else {
-                                let fields: Vec<(Vec<u8>, Vec<u8>)> = args[3..]
-                                    .chunks(2)
-                                    .map(|pair| (pair[0].clone(), pair[1].clone()))
-                                    .collect();
-                                streams_guard
-                                    .entry(args[1].clone())
-                                    .or_default()
-                                    .push(StreamEntry { ms, seq, fields });
-                                notify_stream_waiters(&stream_waiters);
-                                bulk_string(&args[2])
-                            }
-                        }
-                        None => b"-ERR invalid stream ID\r\n".to_vec(),
-                    }
-                }
-                b"TYPE" if args.len() == 2 => {
-                    let is_string = {
-                        let mut store = store.lock().unwrap();
-                        match store.get(&args[1]) {
-                            Some((_, Some(deadline))) if *deadline <= Instant::now() => {
-                                store.remove(&args[1]);
-                                false
-                            }
-                            Some(_) => true,
-                            None => false,
-                        }
-                    };
-                    if is_string {
-                        b"+string\r\n".to_vec()
-                    } else if lists
-                        .lock()
-                        .unwrap()
-                        .get(&args[1])
-                        .map(|list| !list.is_empty())
-                        .unwrap_or(false)
-                    {
-                        b"+list\r\n".to_vec()
-                    } else if streams.lock().unwrap().contains_key(&args[1]) {
-                        b"+stream\r\n".to_vec()
-                    } else {
-                        b"+none\r\n".to_vec()
-                    }
-                }
-                b"LLEN" if args.len() == 2 => {
-                    let lists = lists.lock().unwrap();
-                    let len = lists.get(&args[1]).map(|l| l.len()).unwrap_or(0);
-                    format!(":{}\r\n", len).into_bytes()
-                }
-                b"LPUSH" if args.len() >= 3 => {
-                    let mut lists = lists.lock().unwrap();
-                    let len = {
-                        let list = lists.entry(args[1].clone()).or_default();
-                        for item in &args[2..] {
-                            list.insert(0, item.clone());
-                        }
-                        list.len()
-                    };
-                    let mut waiting = waiters.lock().unwrap();
-                    serve_waiters(&mut lists, &mut waiting, &args[1]);
-                    format!(":{}\r\n", len).into_bytes()
-                }
-                b"LRANGE" if args.len() == 4 => {
-                    match (parse_int(&args[2]), parse_int(&args[3])) {
-                        (Some(start), Some(stop)) => {
-                            let lists = lists.lock().unwrap();
-                            let selected: Vec<Vec<u8>> = match lists.get(&args[1]) {
-                                Some(list) => {
-                                    let len = list.len() as i64;
-                                    // Negative indexes count from the end; one that falls before
-                                    // the first element is treated as index 0.
-                                    let resolve = |i: i64| if i < 0 { (len + i).max(0) } else { i };
-                                    let start = resolve(start);
-                                    let stop = resolve(stop);
-                                    if start < len && start <= stop {
-                                        let end = stop.min(len - 1);
-                                        list[start as usize..=end as usize].to_vec()
-                                    } else {
-                                        Vec::new()
-                                    }
-                                }
-                                None => Vec::new(),
-                            };
-                            array(&selected)
-                        }
-                        _ => b"-ERR value is not an integer or out of range\r\n".to_vec(),
-                    }
-                }
-                _ => b"-ERR unknown command\r\n".to_vec(),
-                }
+                dispatch(&args, &store, &lists, &waiters, &streams, &stream_waiters)
             };
             if stream.write_all(&reply).is_err() {
                 return;
