@@ -149,8 +149,10 @@ fn handle_client(
     stream_waiters: StreamWaiters,
 ) {
     let mut pending: Vec<u8> = Vec::new();
-    // Whether this connection has an open transaction (MULTI seen, no EXEC yet).
+    // Whether this connection has an open transaction (MULTI seen, no EXEC yet),
+    // and the commands it has queued up so far.
     let mut multi_open = false;
+    let mut queued: Vec<Vec<Vec<u8>>> = Vec::new();
     let mut chunk = [0u8; 512];
     loop {
         match stream.read(&mut chunk) {
@@ -160,7 +162,16 @@ fn handle_client(
         while let Some((args, used)) = parse_command(&pending) {
             pending.drain(..used);
             let name = args.first().map(|a| a.to_ascii_uppercase()).unwrap_or_default();
-            let reply: Vec<u8> = match name.as_slice() {
+            // Inside a transaction every command except the transaction ones is
+            // only queued: it answers QUEUED and leaves the data untouched.
+            let is_transaction_command = name.as_slice() == b"MULTI"
+                || name.as_slice() == b"EXEC"
+                || name.as_slice() == b"DISCARD";
+            let reply: Vec<u8> = if multi_open && !is_transaction_command {
+                queued.push(args.clone());
+                b"+QUEUED\r\n".to_vec()
+            } else {
+                match name.as_slice() {
                 b"PING" => b"+PONG\r\n".to_vec(),
                 b"ECHO" if args.len() >= 2 => bulk_string(&args[1]),
                 b"SET" if args.len() >= 3 => {
@@ -197,6 +208,8 @@ fn handle_client(
                 b"EXEC" if args.len() == 1 => {
                     if multi_open {
                         multi_open = false;
+                        // Running the queued commands comes in a later stage.
+                        queued.clear();
                         b"*0\r\n".to_vec()
                     } else {
                         b"-ERR EXEC without MULTI\r\n".to_vec()
@@ -698,6 +711,7 @@ fn handle_client(
                     }
                 }
                 _ => b"-ERR unknown command\r\n".to_vec(),
+                }
             };
             if stream.write_all(&reply).is_err() {
                 return;
