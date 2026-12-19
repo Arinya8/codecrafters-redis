@@ -673,6 +673,9 @@ fn dispatch(
                 _ => b"-ERR value is not an integer or out of range\r\n".to_vec(),
             }
         }
+        // WATCH only has to acknowledge for now; the tracking that aborts a
+        // transaction comes in later stages.
+        b"WATCH" if args.len() >= 2 => b"+OK\r\n".to_vec(),
         _ => b"-ERR unknown command\r\n".to_vec(),
         }
 }
