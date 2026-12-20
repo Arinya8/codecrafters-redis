@@ -673,9 +673,6 @@ fn dispatch(
                 _ => b"-ERR value is not an integer or out of range\r\n".to_vec(),
             }
         }
-        // WATCH only has to acknowledge for now; the tracking that aborts a
-        // transaction comes in later stages.
-        b"WATCH" if args.len() >= 2 => b"+OK\r\n".to_vec(),
         _ => b"-ERR unknown command\r\n".to_vec(),
         }
 }
@@ -693,6 +690,8 @@ fn handle_client(
     // and the commands it has queued up so far.
     let mut multi_open = false;
     let mut queued: Vec<Vec<Vec<u8>>> = Vec::new();
+    // Keys this connection is watching. Recorded now, used by later stages.
+    let mut watched: Vec<Vec<u8>> = Vec::new();
     let mut chunk = [0u8; 512];
     loop {
         match stream.read(&mut chunk) {
@@ -727,6 +726,10 @@ fn handle_client(
                     multi_open = false;
                     queued.clear();
                     b"+OK\r\n".to_vec()
+                } else if name.as_slice() == b"WATCH" && args.len() >= 2 {
+                    // WATCH has to come before MULTI, so it is rejected once the
+                    // transaction has started.
+                    b"-ERR WATCH inside MULTI is not allowed\r\n".to_vec()
                 } else {
                     // Inside a transaction a normal command is only queued: it
                     // answers QUEUED and leaves the data untouched.
@@ -740,6 +743,14 @@ fn handle_client(
             } else if name.as_slice() == b"MULTI" && args.len() == 1 {
                 multi_open = true;
                 queued.clear();
+                b"+OK\r\n".to_vec()
+            } else if name.as_slice() == b"WATCH" && args.len() >= 2 {
+                // Outside a transaction WATCH just records the keys for now.
+                for key in &args[1..] {
+                    if !watched.contains(key) {
+                        watched.push(key.clone());
+                    }
+                }
                 b"+OK\r\n".to_vec()
             } else {
                 dispatch(&args, &store, &lists, &waiters, &streams, &stream_waiters)
