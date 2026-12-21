@@ -21,6 +21,9 @@ type Streams = Arc<Mutex<HashMap<Vec<u8>, Vec<StreamEntry>>>>;
 /// Clients parked in a blocking XREAD. Each push wakes them all; each re-checks
 /// its own keys and ignores the wake-up if nothing relevant arrived.
 type StreamWaiters = Arc<Mutex<Vec<mpsc::Sender<()>>>>;
+/// Per-key mutation counter, bumped on every write. WATCH records the counter it
+/// saw, so a key that was written and then set back still counts as modified.
+type Versions = Arc<Mutex<HashMap<Vec<u8>, u64>>>;
 
 /// Try to parse one RESP array of bulk strings from the front of `buf`.
 /// Returns the parsed arguments and the number of bytes consumed.
@@ -140,6 +143,12 @@ fn notify_stream_waiters(waiters: &Mutex<Vec<mpsc::Sender<()>>>) {
     parked.retain(|tx| tx.send(()).is_ok());
 }
 
+/// Record that `key` was written.
+fn touch(versions: &Versions, key: &[u8]) {
+    let mut versions = versions.lock().unwrap();
+    *versions.entry(key.to_vec()).or_insert(0) += 1;
+}
+
 /// Run one command against the shared data and return the bytes to send back.
 fn dispatch(
     args: &[Vec<u8>],
@@ -148,6 +157,7 @@ fn dispatch(
     waiters: &Waiters,
     streams: &Streams,
     stream_waiters: &StreamWaiters,
+    versions: &Versions,
 ) -> Vec<u8> {
     let name = args.first().map(|a| a.to_ascii_uppercase()).unwrap_or_default();
         match name.as_slice() {
@@ -176,6 +186,7 @@ fn dispatch(
                 .lock()
                 .unwrap()
                 .insert(args[1].clone(), (args[2].clone(), expiry));
+            touch(versions, &args[1]);
             b"+OK\r\n".to_vec()
         }
         b"INCR" if args.len() == 2 => {
@@ -196,6 +207,7 @@ fn dispatch(
                                     args[1].clone(),
                                     (next.to_string().into_bytes(), expiry),
                                 );
+                                touch(versions, &args[1]);
                                 format!(":{}\r\n", next).into_bytes()
                             }
                             None => b"-ERR value is not an integer or out of range\r\n".to_vec(),
@@ -206,6 +218,7 @@ fn dispatch(
                 None => {
                     // A missing key starts counting at 1.
                     store.insert(args[1].clone(), (b"1".to_vec(), None));
+                    touch(versions, &args[1]);
                     b":1\r\n".to_vec()
                 }
             }
@@ -236,6 +249,7 @@ fn dispatch(
                 }
                 list.len()
             };
+            touch(versions, &args[1]);
             let mut waiting = waiters.lock().unwrap();
             serve_waiters(&mut lists, &mut waiting, &args[1]);
             format!(":{}\r\n", len).into_bytes()
@@ -249,6 +263,7 @@ fn dispatch(
                     _ => None,
                 };
                 if let Some(item) = ready {
+                    touch(versions, &key);
                     array(&[key, item])
                 } else {
                     let (tx, rx) = mpsc::channel();
@@ -275,6 +290,9 @@ fn dispatch(
             let popped = lists
                 .get_mut(&args[1])
                 .and_then(|list| if list.is_empty() { None } else { Some(list.remove(0)) });
+            if popped.is_some() {
+                touch(versions, &args[1]);
+            }
             if popped.is_some() && lists.get(&args[1]).map(|l| l.is_empty()).unwrap_or(false) {
                 lists.remove(&args[1]);
             }
@@ -293,6 +311,9 @@ fn dispatch(
                     }
                     None => Vec::new(),
                 };
+                if !removed.is_empty() {
+                    touch(versions, &args[1]);
+                }
                 if lists.get(&args[1]).map(|l| l.is_empty()).unwrap_or(false) {
                     lists.remove(&args[1]);
                 }
@@ -528,6 +549,7 @@ fn dispatch(
                 .entry(args[1].clone())
                 .or_default()
                 .push(StreamEntry { ms, seq, fields });
+            touch(versions, &args[1]);
             notify_stream_waiters(&stream_waiters);
             bulk_string(format!("{}-{}", ms, seq).as_bytes())
         }
@@ -564,6 +586,7 @@ fn dispatch(
                             .entry(args[1].clone())
                             .or_default()
                             .push(StreamEntry { ms, seq, fields });
+                        touch(versions, &args[1]);
                         notify_stream_waiters(&stream_waiters);
                         bulk_string(format!("{}-{}", ms, seq).as_bytes())
                     }
@@ -594,6 +617,7 @@ fn dispatch(
                             .entry(args[1].clone())
                             .or_default()
                             .push(StreamEntry { ms, seq, fields });
+                        touch(versions, &args[1]);
                         notify_stream_waiters(&stream_waiters);
                         bulk_string(&args[2])
                     }
@@ -643,6 +667,7 @@ fn dispatch(
                 }
                 list.len()
             };
+            touch(versions, &args[1]);
             let mut waiting = waiters.lock().unwrap();
             serve_waiters(&mut lists, &mut waiting, &args[1]);
             format!(":{}\r\n", len).into_bytes()
@@ -684,14 +709,16 @@ fn handle_client(
     waiters: Waiters,
     streams: Streams,
     stream_waiters: StreamWaiters,
+    versions: Versions,
 ) {
     let mut pending: Vec<u8> = Vec::new();
     // Whether this connection has an open transaction (MULTI seen, no EXEC yet),
     // and the commands it has queued up so far.
     let mut multi_open = false;
     let mut queued: Vec<Vec<Vec<u8>>> = Vec::new();
-    // Keys this connection is watching. Recorded now, used by later stages.
-    let mut watched: Vec<Vec<u8>> = Vec::new();
+    // Keys this connection is watching, with the mutation counter each one had
+    // when WATCH was called.
+    let mut watched: HashMap<Vec<u8>, u64> = HashMap::new();
     let mut chunk = [0u8; 512];
     loop {
         match stream.read(&mut chunk) {
@@ -703,22 +730,39 @@ fn handle_client(
             let name = args.first().map(|a| a.to_ascii_uppercase()).unwrap_or_default();
             let reply: Vec<u8> = if multi_open {
                 if name.as_slice() == b"EXEC" && args.len() == 1 {
-                    // EXEC runs every queued command in order and answers with
-                    // the array of their replies.
-                    multi_open = false;
-                    let queued_commands = std::mem::take(&mut queued);
-                    let mut out = format!("*{}\r\n", queued_commands.len()).into_bytes();
-                    for command in &queued_commands {
-                        out.extend_from_slice(&dispatch(
-                            command,
-                            &store,
-                            &lists,
-                            &waiters,
-                            &streams,
-                            &stream_waiters,
-                        ));
+                    // A watched key that was written since WATCH aborts the whole
+                    // transaction: nothing runs and the reply is a null array.
+                    let dirty = {
+                        let current = versions.lock().unwrap();
+                        watched
+                            .iter()
+                            .any(|(key, seen)| current.get(key).copied().unwrap_or(0) != *seen)
+                    };
+                    if dirty {
+                        multi_open = false;
+                        queued.clear();
+                        watched.clear();
+                        b"*-1\r\n".to_vec()
+                    } else {
+                        // EXEC runs every queued command in order and answers with
+                        // the array of their replies.
+                        multi_open = false;
+                        watched.clear();
+                        let queued_commands = std::mem::take(&mut queued);
+                        let mut out = format!("*{}\r\n", queued_commands.len()).into_bytes();
+                        for command in &queued_commands {
+                            out.extend_from_slice(&dispatch(
+                                command,
+                                &store,
+                                &lists,
+                                &waiters,
+                                &streams,
+                                &stream_waiters,
+                                &versions,
+                            ));
+                        }
+                        out
                     }
-                    out
                 } else if name.as_slice() == b"MULTI" && args.len() == 1 {
                     b"+OK\r\n".to_vec()
                 } else if name.as_slice() == b"DISCARD" && args.len() == 1 {
@@ -745,15 +789,18 @@ fn handle_client(
                 queued.clear();
                 b"+OK\r\n".to_vec()
             } else if name.as_slice() == b"WATCH" && args.len() >= 2 {
-                // Outside a transaction WATCH just records the keys for now.
-                for key in &args[1..] {
-                    if !watched.contains(key) {
-                        watched.push(key.clone());
+                // Outside a transaction WATCH records each key with the counter
+                // it has right now.
+                {
+                    let current = versions.lock().unwrap();
+                    for key in &args[1..] {
+                        let seen = current.get(key).copied().unwrap_or(0);
+                        watched.entry(key.clone()).or_insert(seen);
                     }
                 }
                 b"+OK\r\n".to_vec()
             } else {
-                dispatch(&args, &store, &lists, &waiters, &streams, &stream_waiters)
+                dispatch(&args, &store, &lists, &waiters, &streams, &stream_waiters, &versions)
             };
             if stream.write_all(&reply).is_err() {
                 return;
@@ -771,6 +818,7 @@ fn main() {
     let waiters: Waiters = Arc::new(Mutex::new(HashMap::new()));
     let streams: Streams = Arc::new(Mutex::new(HashMap::new()));
     let stream_waiters: StreamWaiters = Arc::new(Mutex::new(Vec::new()));
+    let versions: Versions = Arc::new(Mutex::new(HashMap::new()));
     let listener = TcpListener::bind("127.0.0.1:6379").unwrap();
     for stream in listener.incoming() {
         match stream {
@@ -781,8 +829,17 @@ fn main() {
                 let waiters = Arc::clone(&waiters);
                 let streams = Arc::clone(&streams);
                 let stream_waiters = Arc::clone(&stream_waiters);
+                let versions = Arc::clone(&versions);
                 thread::spawn(move || {
-                    handle_client(stream, store, lists, waiters, streams, stream_waiters)
+                    handle_client(
+                        stream,
+                        store,
+                        lists,
+                        waiters,
+                        streams,
+                        stream_waiters,
+                        versions,
+                    )
                 });
             }
             Err(e) => {
