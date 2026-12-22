@@ -788,6 +788,11 @@ fn handle_client(
                 multi_open = true;
                 queued.clear();
                 b"+OK\r\n".to_vec()
+            } else if name.as_slice() == b"UNWATCH" && args.len() == 1 {
+                // UNWATCH drops every watched key, so later changes to them no
+                // longer abort a transaction.
+                watched.clear();
+                b"+OK\r\n".to_vec()
             } else if name.as_slice() == b"WATCH" && args.len() >= 2 {
                 // Outside a transaction WATCH records each key with the counter
                 // it has right now.
