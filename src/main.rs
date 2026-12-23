@@ -766,9 +766,11 @@ fn handle_client(
                 } else if name.as_slice() == b"MULTI" && args.len() == 1 {
                     b"+OK\r\n".to_vec()
                 } else if name.as_slice() == b"DISCARD" && args.len() == 1 {
-                    // DISCARD throws away everything queued and closes the transaction.
+                    // DISCARD throws away everything queued, closes the transaction
+                    // and drops the watched keys, just like EXEC does.
                     multi_open = false;
                     queued.clear();
+                    watched.clear();
                     b"+OK\r\n".to_vec()
                 } else if name.as_slice() == b"WATCH" && args.len() >= 2 {
                     // WATCH has to come before MULTI, so it is rejected once the
