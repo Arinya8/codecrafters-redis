@@ -826,7 +826,19 @@ fn main() {
     let streams: Streams = Arc::new(Mutex::new(HashMap::new()));
     let stream_waiters: StreamWaiters = Arc::new(Mutex::new(Vec::new()));
     let versions: Versions = Arc::new(Mutex::new(HashMap::new()));
-    let listener = TcpListener::bind("127.0.0.1:6379").unwrap();
+    // The tester may pass --port to run several servers at once; 6379 is the default.
+    let mut port: u16 = 6379;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--port" {
+            if let Some(value) = args.next() {
+                if let Ok(parsed) = value.parse() {
+                    port = parsed;
+                }
+            }
+        }
+    }
+    let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
     for stream in listener.incoming() {
         match stream {
             Ok(stream) => {
