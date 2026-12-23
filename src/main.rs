@@ -698,6 +698,9 @@ fn dispatch(
                 _ => b"-ERR value is not an integer or out of range\r\n".to_vec(),
             }
         }
+        // INFO answers with the replication section; only the role key matters so
+        // far, the rest of the fields come in later stages.
+        b"INFO" => bulk_string(b"# Replication\r\nrole:master\r\n"),
         _ => b"-ERR unknown command\r\n".to_vec(),
         }
 }
