@@ -2,6 +2,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -18,6 +19,9 @@ struct StreamEntry {
 }
 
 type Streams = Arc<Mutex<HashMap<Vec<u8>, Vec<StreamEntry>>>>;
+
+/// Whether this server was started as a replica (--replicaof given).
+static IS_REPLICA: AtomicBool = AtomicBool::new(false);
 /// Clients parked in a blocking XREAD. Each push wakes them all; each re-checks
 /// its own keys and ignores the wake-up if nothing relevant arrived.
 type StreamWaiters = Arc<Mutex<Vec<mpsc::Sender<()>>>>;
@@ -700,7 +704,14 @@ fn dispatch(
         }
         // INFO answers with the replication section; only the role key matters so
         // far, the rest of the fields come in later stages.
-        b"INFO" => bulk_string(b"# Replication\r\nrole:master\r\n"),
+        b"INFO" => {
+            let role = if IS_REPLICA.load(Ordering::Relaxed) {
+                "slave"
+            } else {
+                "master"
+            };
+            bulk_string(format!("# Replication\r\nrole:{}\r\n", role).as_bytes())
+        }
         _ => b"-ERR unknown command\r\n".to_vec(),
         }
 }
@@ -838,6 +849,11 @@ fn main() {
                 if let Ok(parsed) = value.parse() {
                     port = parsed;
                 }
+            }
+        } else if arg == "--replicaof" {
+            // The value is "<host> <port>"; the role is all we need so far.
+            if args.next().is_some() {
+                IS_REPLICA.store(true, Ordering::Relaxed);
             }
         }
     }
