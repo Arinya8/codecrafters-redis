@@ -22,6 +22,10 @@ type Streams = Arc<Mutex<HashMap<Vec<u8>, Vec<StreamEntry>>>>;
 
 /// Whether this server was started as a replica (--replicaof given).
 static IS_REPLICA: AtomicBool = AtomicBool::new(false);
+
+/// The master's replication ID. A real server generates this per boot; the
+/// challenge lets us hardcode it.
+const REPL_ID: &str = "8371b4fb1155b71f4a04d3e1bc3e18c4a990aeeb";
 /// Clients parked in a blocking XREAD. Each push wakes them all; each re-checks
 /// its own keys and ignores the wake-up if nothing relevant arrived.
 type StreamWaiters = Arc<Mutex<Vec<mpsc::Sender<()>>>>;
@@ -710,7 +714,13 @@ fn dispatch(
             } else {
                 "master"
             };
-            bulk_string(format!("# Replication\r\nrole:{}\r\n", role).as_bytes())
+            bulk_string(
+                format!(
+                    "# Replication\r\nrole:{}\r\nmaster_replid:{}\r\nmaster_repl_offset:0\r\n",
+                    role, REPL_ID
+                )
+                .as_bytes(),
+            )
         }
         _ => b"-ERR unknown command\r\n".to_vec(),
         }
