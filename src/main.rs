@@ -899,6 +899,14 @@ fn replica_handshake(host: String, port: u16, own_port: u16) {
         return;
     }
     wait_reply(&mut stream);
+    // Step 3: ask for a full sync; "?" and -1 mean "I have nothing yet".
+    if stream
+        .write_all(b"*3\r\n$5\r\nPSYNC\r\n$1\r\n?\r\n$2\r\n-1\r\n")
+        .is_err()
+    {
+        return;
+    }
+    wait_reply(&mut stream);
     // Keep reading so the connection stays healthy for the later steps.
     let _ = stream.set_read_timeout(None);
     let mut buf = [0u8; 1024];
