@@ -842,7 +842,26 @@ fn handle_client(
 
 /// Talk to the master: connect, then send the first handshake step. The
 /// connection is kept open for the later handshake steps.
-fn replica_handshake(host: String, port: u16) {
+/// Wait for one reply line from the master, giving up after a couple of seconds
+/// so a quiet master cannot stall the handshake.
+fn wait_reply(stream: &mut TcpStream) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let mut line = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        match stream.read(&mut byte) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                line.push(byte[0]);
+                if line.ends_with(b"\r\n") {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn replica_handshake(host: String, port: u16, own_port: u16) {
     let mut connected = None;
     for _ in 0..50 {
         match TcpStream::connect((host.as_str(), port)) {
@@ -861,7 +880,27 @@ fn replica_handshake(host: String, port: u16) {
     if stream.write_all(b"*1\r\n$4\r\nPING\r\n").is_err() {
         return;
     }
-    // Read whatever the master sends back so the connection stays healthy.
+    wait_reply(&mut stream);
+    // Step 2: tell the master which port we listen on, then our capabilities.
+    let listening_port = own_port.to_string();
+    let replconf_port = format!(
+        "*3\r\n$8\r\nREPLCONF\r\n$14\r\nlistening-port\r\n${}\r\n{}\r\n",
+        listening_port.len(),
+        listening_port
+    );
+    if stream.write_all(replconf_port.as_bytes()).is_err() {
+        return;
+    }
+    wait_reply(&mut stream);
+    if stream
+        .write_all(b"*3\r\n$8\r\nREPLCONF\r\n$4\r\ncapa\r\n$6\r\npsync2\r\n")
+        .is_err()
+    {
+        return;
+    }
+    wait_reply(&mut stream);
+    // Keep reading so the connection stays healthy for the later steps.
+    let _ = stream.set_read_timeout(None);
     let mut buf = [0u8; 1024];
     loop {
         match stream.read(&mut buf) {
@@ -907,7 +946,7 @@ fn main() {
         }
     }
     if let Some((host, master_port)) = master {
-        thread::spawn(move || replica_handshake(host, master_port));
+        thread::spawn(move || replica_handshake(host, master_port, port));
     }
     let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
     for stream in listener.incoming() {
