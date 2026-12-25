@@ -840,6 +840,37 @@ fn handle_client(
     }
 }
 
+/// Talk to the master: connect, then send the first handshake step. The
+/// connection is kept open for the later handshake steps.
+fn replica_handshake(host: String, port: u16) {
+    let mut connected = None;
+    for _ in 0..50 {
+        match TcpStream::connect((host.as_str(), port)) {
+            Ok(stream) => {
+                connected = Some(stream);
+                break;
+            }
+            Err(_) => thread::sleep(Duration::from_millis(200)),
+        }
+    }
+    let mut stream = match connected {
+        Some(stream) => stream,
+        None => return,
+    };
+    // Step 1 of the handshake: PING, encoded as a RESP array.
+    if stream.write_all(b"*1\r\n$4\r\nPING\r\n").is_err() {
+        return;
+    }
+    // Read whatever the master sends back so the connection stays healthy.
+    let mut buf = [0u8; 1024];
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+    }
+}
+
 fn main() {
     // You can use print statements as follows for debugging, they'll be visible when running tests.
     println!("Logs from your program will appear here!");
@@ -852,6 +883,8 @@ fn main() {
     let versions: Versions = Arc::new(Mutex::new(HashMap::new()));
     // The tester may pass --port to run several servers at once; 6379 is the default.
     let mut port: u16 = 6379;
+    // Where the master lives when this server was started with --replicaof.
+    let mut master: Option<(String, u16)> = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         if arg == "--port" {
@@ -861,11 +894,20 @@ fn main() {
                 }
             }
         } else if arg == "--replicaof" {
-            // The value is "<host> <port>"; the role is all we need so far.
-            if args.next().is_some() {
+            // The value is "<host> <port>".
+            if let Some(value) = args.next() {
                 IS_REPLICA.store(true, Ordering::Relaxed);
+                let mut parts = value.split_whitespace();
+                if let (Some(host), Some(master_port)) = (parts.next(), parts.next()) {
+                    if let Ok(parsed) = master_port.parse() {
+                        master = Some((host.to_string(), parsed));
+                    }
+                }
             }
         }
+    }
+    if let Some((host, master_port)) = master {
+        thread::spawn(move || replica_handshake(host, master_port));
     }
     let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
     for stream in listener.incoming() {
