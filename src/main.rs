@@ -26,6 +26,18 @@ static IS_REPLICA: AtomicBool = AtomicBool::new(false);
 /// The master's replication ID. A real server generates this per boot; the
 /// challenge lets us hardcode it.
 const REPL_ID: &str = "8371b4fb1155b71f4a04d3e1bc3e18c4a990aeeb";
+
+/// An empty RDB file (no keys in the database), sent to a replica after FULLRESYNC.
+const EMPTY_RDB: [u8; 88] = [
+    0x52, 0x45, 0x44, 0x49, 0x53, 0x30, 0x30, 0x31, 0x31, 0xfa, 0x09, 0x72,
+    0x65, 0x64, 0x69, 0x73, 0x2d, 0x76, 0x65, 0x72, 0x05, 0x37, 0x2e, 0x32,
+    0x2e, 0x30, 0xfa, 0x0a, 0x72, 0x65, 0x64, 0x69, 0x73, 0x2d, 0x62, 0x69,
+    0x74, 0x73, 0xc0, 0x40, 0xfa, 0x05, 0x63, 0x74, 0x69, 0x6d, 0x65, 0xc2,
+    0x6d, 0x08, 0xbc, 0x65, 0xfa, 0x08, 0x75, 0x73, 0x65, 0x64, 0x2d, 0x6d,
+    0x65, 0x6d, 0xc2, 0xb0, 0xc4, 0x10, 0x00, 0xfa, 0x08, 0x61, 0x6f, 0x66,
+    0x2d, 0x62, 0x61, 0x73, 0x65, 0xc0, 0x00, 0xff, 0xf0, 0x6e, 0x3b, 0xfe,
+    0xc0, 0xff, 0x5a, 0xa2,
+];
 /// Clients parked in a blocking XREAD. Each push wakes them all; each re-checks
 /// its own keys and ignores the wake-up if nothing relevant arrived.
 type StreamWaiters = Arc<Mutex<Vec<mpsc::Sender<()>>>>;
@@ -706,8 +718,15 @@ fn dispatch(
                 _ => b"-ERR value is not an integer or out of range\r\n".to_vec(),
             }
         }
-        // As a master we cannot do a partial sync, so every PSYNC gets a full one.
-        b"PSYNC" => format!("+FULLRESYNC {} 0\r\n", REPL_ID).into_bytes(),
+        // As a master we cannot do a partial sync, so every PSYNC gets a full one:
+        // the FULLRESYNC line, then the empty RDB file as $<len>\r\n<bytes>
+        // (no trailing CRLF, this is not a RESP bulk string).
+        b"PSYNC" => {
+            let mut reply = format!("+FULLRESYNC {} 0\r\n", REPL_ID).into_bytes();
+            reply.extend_from_slice(format!("${}\r\n", EMPTY_RDB.len()).as_bytes());
+            reply.extend_from_slice(&EMPTY_RDB);
+            reply
+        }
         // As a master, the arguments of REPLCONF do not matter yet: acknowledge it.
         b"REPLCONF" => b"+OK\r\n".to_vec(),
         // INFO answers with the replication section; only the role key matters so
