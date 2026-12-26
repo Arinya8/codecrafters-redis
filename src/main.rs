@@ -706,6 +706,8 @@ fn dispatch(
                 _ => b"-ERR value is not an integer or out of range\r\n".to_vec(),
             }
         }
+        // As a master we cannot do a partial sync, so every PSYNC gets a full one.
+        b"PSYNC" => format!("+FULLRESYNC {} 0\r\n", REPL_ID).into_bytes(),
         // As a master, the arguments of REPLCONF do not matter yet: acknowledge it.
         b"REPLCONF" => b"+OK\r\n".to_vec(),
         // INFO answers with the replication section; only the role key matters so
