@@ -27,6 +27,9 @@ static IS_REPLICA: AtomicBool = AtomicBool::new(false);
 /// challenge lets us hardcode it.
 const REPL_ID: &str = "8371b4fb1155b71f4a04d3e1bc3e18c4a990aeeb";
 
+/// Connections that finished the handshake and now receive every write command.
+type Replicas = Arc<Mutex<Vec<TcpStream>>>;
+
 /// An empty RDB file (no keys in the database), sent to a replica after FULLRESYNC.
 const EMPTY_RDB: [u8; 88] = [
     0x52, 0x45, 0x44, 0x49, 0x53, 0x30, 0x30, 0x31, 0x31, 0xfa, 0x09, 0x72,
@@ -161,6 +164,27 @@ fn serve_waiters(
 fn notify_stream_waiters(waiters: &Mutex<Vec<mpsc::Sender<()>>>) {
     let mut parked = waiters.lock().unwrap();
     parked.retain(|tx| tx.send(()).is_ok());
+}
+
+/// Commands that change the dataset, and so have to reach every replica.
+fn is_write_command(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b"SET" | b"INCR" | b"RPUSH" | b"LPUSH" | b"LPOP" | b"BLPOP" | b"XADD" | b"DEL"
+    )
+}
+
+/// Send one command's raw bytes to every connected replica, dropping any that
+/// have gone away.
+fn broadcast_command(replicas: &Replicas, raw: &[u8]) {
+    let mut registered = replicas.lock().unwrap();
+    let mut alive = Vec::with_capacity(registered.len());
+    for mut replica in registered.drain(..) {
+        if replica.write_all(raw).is_ok() {
+            alive.push(replica);
+        }
+    }
+    *registered = alive;
 }
 
 /// Record that `key` was written.
@@ -718,15 +742,6 @@ fn dispatch(
                 _ => b"-ERR value is not an integer or out of range\r\n".to_vec(),
             }
         }
-        // As a master we cannot do a partial sync, so every PSYNC gets a full one:
-        // the FULLRESYNC line, then the empty RDB file as $<len>\r\n<bytes>
-        // (no trailing CRLF, this is not a RESP bulk string).
-        b"PSYNC" => {
-            let mut reply = format!("+FULLRESYNC {} 0\r\n", REPL_ID).into_bytes();
-            reply.extend_from_slice(format!("${}\r\n", EMPTY_RDB.len()).as_bytes());
-            reply.extend_from_slice(&EMPTY_RDB);
-            reply
-        }
         // As a master, the arguments of REPLCONF do not matter yet: acknowledge it.
         b"REPLCONF" => b"+OK\r\n".to_vec(),
         // INFO answers with the replication section; only the role key matters so
@@ -757,6 +772,7 @@ fn handle_client(
     streams: Streams,
     stream_waiters: StreamWaiters,
     versions: Versions,
+    replicas: Replicas,
 ) {
     let mut pending: Vec<u8> = Vec::new();
     // Whether this connection has an open transaction (MULTI seen, no EXEC yet),
@@ -773,6 +789,7 @@ fn handle_client(
             Ok(n) => pending.extend_from_slice(&chunk[..n]),
         }
         while let Some((args, used)) = parse_command(&pending) {
+            let raw = pending[..used].to_vec();
             pending.drain(..used);
             let name = args.first().map(|a| a.to_ascii_uppercase()).unwrap_or_default();
             let reply: Vec<u8> = if multi_open {
@@ -837,6 +854,18 @@ fn handle_client(
                 multi_open = true;
                 queued.clear();
                 b"+OK\r\n".to_vec()
+            } else if name.as_slice() == b"PSYNC" {
+                // As a master we cannot do a partial sync, so every PSYNC gets a
+                // full one: the FULLRESYNC line, then the empty RDB file as
+                // $<len>\r\n<bytes> (no trailing CRLF, not a RESP bulk string).
+                // From here on this connection receives every write command.
+                if let Ok(handle) = stream.try_clone() {
+                    replicas.lock().unwrap().push(handle);
+                }
+                let mut reply = format!("+FULLRESYNC {} 0\r\n", REPL_ID).into_bytes();
+                reply.extend_from_slice(format!("${}\r\n", EMPTY_RDB.len()).as_bytes());
+                reply.extend_from_slice(&EMPTY_RDB);
+                reply
             } else if name.as_slice() == b"UNWATCH" && args.len() == 1 {
                 // UNWATCH drops every watched key, so later changes to them no
                 // longer abort a transaction.
@@ -858,6 +887,9 @@ fn handle_client(
             };
             if stream.write_all(&reply).is_err() {
                 return;
+            }
+            if is_write_command(&name) {
+                broadcast_command(&replicas, &raw);
             }
         }
     }
@@ -951,6 +983,7 @@ fn main() {
     let streams: Streams = Arc::new(Mutex::new(HashMap::new()));
     let stream_waiters: StreamWaiters = Arc::new(Mutex::new(Vec::new()));
     let versions: Versions = Arc::new(Mutex::new(HashMap::new()));
+    let replicas: Replicas = Arc::new(Mutex::new(Vec::new()));
     // The tester may pass --port to run several servers at once; 6379 is the default.
     let mut port: u16 = 6379;
     // Where the master lives when this server was started with --replicaof.
@@ -990,6 +1023,7 @@ fn main() {
                 let streams = Arc::clone(&streams);
                 let stream_waiters = Arc::clone(&stream_waiters);
                 let versions = Arc::clone(&versions);
+                let replicas = Arc::clone(&replicas);
                 thread::spawn(move || {
                     handle_client(
                         stream,
@@ -999,6 +1033,7 @@ fn main() {
                         streams,
                         stream_waiters,
                         versions,
+                        replicas,
                     )
                 });
             }
