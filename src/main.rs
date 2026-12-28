@@ -1035,7 +1035,23 @@ fn replica_apply_stream(
             if args.is_empty() {
                 continue;
             }
-            // The reply is thrown away: a replica never answers the master.
+            let name = args[0].to_ascii_uppercase();
+            if name == b"REPLCONF"
+                && args.len() >= 2
+                && args[1].eq_ignore_ascii_case(b"GETACK")
+            {
+                // The master asks how much of the stream we have processed.
+                // The offset is still fixed at 0 until offsets are tracked.
+                if stream
+                    .write_all(b"*3\r\n$8\r\nREPLCONF\r\n$3\r\nACK\r\n$1\r\n0\r\n")
+                    .is_err()
+                {
+                    return;
+                }
+                continue;
+            }
+            // Every other reply is thrown away: a replica answers the master
+            // only for GETACK.
             let _ = dispatch(
                 &args,
                 &store,
