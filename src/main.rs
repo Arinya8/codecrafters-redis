@@ -1001,6 +1001,9 @@ fn replica_apply_stream(
     let mut pending: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 4096];
     let mut rdb_skipped = false;
+    // Bytes of replicated commands processed so far, which is the offset the
+    // master is told about when it asks for an ACK.
+    let mut offset: usize = 0;
     loop {
         match stream.read(&mut chunk) {
             Ok(0) | Err(_) => break,
@@ -1040,16 +1043,22 @@ fn replica_apply_stream(
                 && args.len() >= 2
                 && args[1].eq_ignore_ascii_case(b"GETACK")
             {
-                // The master asks how much of the stream we have processed.
-                // The offset is still fixed at 0 until offsets are tracked.
-                if stream
-                    .write_all(b"*3\r\n$8\r\nREPLCONF\r\n$3\r\nACK\r\n$1\r\n0\r\n")
-                    .is_err()
-                {
+                // The master asks how much of the stream we have processed. The
+                // request itself is not part of the offset it is asking about,
+                // but it counts towards the next one.
+                let digits = offset.to_string();
+                let reply = format!(
+                    "*3\r\n$8\r\nREPLCONF\r\n$3\r\nACK\r\n${}\r\n{}\r\n",
+                    digits.len(),
+                    digits
+                );
+                offset += used;
+                if stream.write_all(reply.as_bytes()).is_err() {
                     return;
                 }
                 continue;
             }
+            offset += used;
             // Every other reply is thrown away: a replica answers the master
             // only for GETACK.
             let _ = dispatch(
