@@ -916,7 +916,17 @@ fn wait_reply(stream: &mut TcpStream) {
     }
 }
 
-fn replica_handshake(host: String, port: u16, own_port: u16) {
+fn replica_handshake(
+    host: String,
+    port: u16,
+    own_port: u16,
+    store: Store,
+    lists: Lists,
+    waiters: Waiters,
+    streams: Streams,
+    stream_waiters: StreamWaiters,
+    versions: Versions,
+) {
     let mut connected = None;
     for _ in 0..50 {
         match TcpStream::connect((host.as_str(), port)) {
@@ -962,13 +972,79 @@ fn replica_handshake(host: String, port: u16, own_port: u16) {
         return;
     }
     wait_reply(&mut stream);
-    // Keep reading so the connection stays healthy for the later steps.
+    // The FULLRESYNC line came first. The RDB file follows it on this same
+    // connection, and after that the master sends the commands it propagates.
     let _ = stream.set_read_timeout(None);
-    let mut buf = [0u8; 1024];
+    replica_apply_stream(
+        stream,
+        store,
+        lists,
+        waiters,
+        streams,
+        stream_waiters,
+        versions,
+    );
+}
+
+/// Read what the master sends after the handshake: the RDB file first, then the
+/// commands it propagates. Each propagated command is applied exactly like a
+/// client command, except that nothing is written back to the master.
+fn replica_apply_stream(
+    mut stream: TcpStream,
+    store: Store,
+    lists: Lists,
+    waiters: Waiters,
+    streams: Streams,
+    stream_waiters: StreamWaiters,
+    versions: Versions,
+) {
+    let mut pending: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut rdb_skipped = false;
     loop {
-        match stream.read(&mut buf) {
+        match stream.read(&mut chunk) {
             Ok(0) | Err(_) => break,
-            Ok(_) => {}
+            Ok(n) => pending.extend_from_slice(&chunk[..n]),
+        }
+        if !rdb_skipped {
+            // The RDB is a $<len> header followed by <len> raw bytes with no
+            // trailing CRLF, so it cannot be read as a normal bulk string. A
+            // command can arrive in the same segment, so only the file is
+            // dropped and whatever follows stays in the buffer.
+            let (header_end, len) = match pending.windows(2).position(|w| w == b"\r\n") {
+                Some(pos) if pending.first() == Some(&b'$') => {
+                    match std::str::from_utf8(&pending[1..pos])
+                        .ok()
+                        .and_then(|s| s.parse::<usize>().ok())
+                    {
+                        Some(len) => (pos, len),
+                        None => return,
+                    }
+                }
+                _ => continue,
+            };
+            let body = header_end + 2;
+            if pending.len() < body + len {
+                continue;
+            }
+            pending.drain(..body + len);
+            rdb_skipped = true;
+        }
+        while let Some((args, used)) = parse_command(&pending) {
+            pending.drain(..used);
+            if args.is_empty() {
+                continue;
+            }
+            // The reply is thrown away: a replica never answers the master.
+            let _ = dispatch(
+                &args,
+                &store,
+                &lists,
+                &waiters,
+                &streams,
+                &stream_waiters,
+                &versions,
+            );
         }
     }
 }
@@ -1010,7 +1086,27 @@ fn main() {
         }
     }
     if let Some((host, master_port)) = master {
-        thread::spawn(move || replica_handshake(host, master_port, port));
+        // The replica applies what the master propagates, so the handshake
+        // thread needs the same shared state the clients use.
+        let store = Arc::clone(&store);
+        let lists = Arc::clone(&lists);
+        let waiters = Arc::clone(&waiters);
+        let streams = Arc::clone(&streams);
+        let stream_waiters = Arc::clone(&stream_waiters);
+        let versions = Arc::clone(&versions);
+        thread::spawn(move || {
+            replica_handshake(
+                host,
+                master_port,
+                port,
+                store,
+                lists,
+                waiters,
+                streams,
+                stream_waiters,
+                versions,
+            )
+        });
     }
     let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
     for stream in listener.incoming() {
