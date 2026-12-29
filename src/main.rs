@@ -866,6 +866,12 @@ fn handle_client(
                 reply.extend_from_slice(format!("${}\r\n", EMPTY_RDB.len()).as_bytes());
                 reply.extend_from_slice(&EMPTY_RDB);
                 reply
+            } else if name.as_slice() == b"WAIT" && args.len() == 3 {
+                // WAIT answers with the number of replicas that acknowledged
+                // the writes before it. Nothing is tracked yet, so the answer
+                // is just how many replicas are attached.
+                let count = replicas.lock().unwrap().len();
+                format!(":{}\r\n", count).into_bytes()
             } else if name.as_slice() == b"UNWATCH" && args.len() == 1 {
                 // UNWATCH drops every watched key, so later changes to them no
                 // longer abort a transaction.
