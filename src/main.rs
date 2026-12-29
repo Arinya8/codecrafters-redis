@@ -2,7 +2,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -27,8 +27,21 @@ static IS_REPLICA: AtomicBool = AtomicBool::new(false);
 /// challenge lets us hardcode it.
 const REPL_ID: &str = "8371b4fb1155b71f4a04d3e1bc3e18c4a990aeeb";
 
+/// One replica link: the socket that carries propagated commands, plus the last
+/// offset that replica reported in a REPLCONF ACK.
+struct ReplicaHandle {
+    stream: TcpStream,
+    ack: Arc<AtomicUsize>,
+}
+
 /// Connections that finished the handshake and now receive every write command.
-type Replicas = Arc<Mutex<Vec<TcpStream>>>;
+type Replicas = Arc<Mutex<Vec<ReplicaHandle>>>;
+
+/// Bytes of write commands handed to the replicas so far, and the offset the
+/// last WAIT was answered at, so a WAIT with nothing new to wait for answers at
+/// once instead of asking the replicas anything.
+static MASTER_OFFSET: AtomicUsize = AtomicUsize::new(0);
+static LAST_WAIT_OFFSET: AtomicUsize = AtomicUsize::new(0);
 
 /// An empty RDB file (no keys in the database), sent to a replica after FULLRESYNC.
 const EMPTY_RDB: [u8; 88] = [
@@ -174,13 +187,36 @@ fn is_write_command(name: &[u8]) -> bool {
     )
 }
 
+/// Read the ACKs a replica sends back and remember the newest offset it reports.
+fn replica_ack_reader(mut stream: TcpStream, ack: Arc<AtomicUsize>) {
+    let mut pending: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 1024];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => pending.extend_from_slice(&chunk[..n]),
+        }
+        while let Some((args, used)) = parse_command(&pending) {
+            pending.drain(..used);
+            if args.len() >= 3
+                && args[0].eq_ignore_ascii_case(b"REPLCONF")
+                && args[1].eq_ignore_ascii_case(b"ACK")
+            {
+                if let Some(offset) = parse_int(&args[2]) {
+                    ack.store(offset.max(0) as usize, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+}
+
 /// Send one command's raw bytes to every connected replica, dropping any that
 /// have gone away.
 fn broadcast_command(replicas: &Replicas, raw: &[u8]) {
     let mut registered = replicas.lock().unwrap();
     let mut alive = Vec::with_capacity(registered.len());
     for mut replica in registered.drain(..) {
-        if replica.write_all(raw).is_ok() {
+        if replica.stream.write_all(raw).is_ok() {
             alive.push(replica);
         }
     }
@@ -782,6 +818,9 @@ fn handle_client(
     // Keys this connection is watching, with the mutation counter each one had
     // when WATCH was called.
     let mut watched: HashMap<Vec<u8>, u64> = HashMap::new();
+    // Set once this connection turns into a replica link, whose read side then
+    // belongs to a thread of its own.
+    let mut replica_ack: Option<Arc<AtomicUsize>> = None;
     let mut chunk = [0u8; 512];
     loop {
         match stream.read(&mut chunk) {
@@ -859,19 +898,47 @@ fn handle_client(
                 // full one: the FULLRESYNC line, then the empty RDB file as
                 // $<len>\r\n<bytes> (no trailing CRLF, not a RESP bulk string).
                 // From here on this connection receives every write command.
+                let ack = Arc::new(AtomicUsize::new(0));
                 if let Ok(handle) = stream.try_clone() {
-                    replicas.lock().unwrap().push(handle);
+                    replicas.lock().unwrap().push(ReplicaHandle {
+                        stream: handle,
+                        ack: Arc::clone(&ack),
+                    });
                 }
+                replica_ack = Some(ack);
                 let mut reply = format!("+FULLRESYNC {} 0\r\n", REPL_ID).into_bytes();
                 reply.extend_from_slice(format!("${}\r\n", EMPTY_RDB.len()).as_bytes());
                 reply.extend_from_slice(&EMPTY_RDB);
                 reply
             } else if name.as_slice() == b"WAIT" && args.len() == 3 {
-                // WAIT answers with the number of replicas that acknowledged
-                // the writes before it. Nothing is tracked yet, so the answer
-                // is just how many replicas are attached.
-                let count = replicas.lock().unwrap().len();
-                format!(":{}\r\n", count).into_bytes()
+                // WAIT counts the replicas that have processed every write sent
+                // before it. Only a write since the last WAIT makes the master
+                // ask the replicas how far they have got.
+                let want = parse_int(&args[1]).unwrap_or(0).max(0) as usize;
+                let timeout = parse_int(&args[2]).unwrap_or(0).max(0) as u64;
+                let offset = MASTER_OFFSET.load(Ordering::Relaxed);
+                if offset != LAST_WAIT_OFFSET.swap(offset, Ordering::Relaxed) {
+                    let mut registered = replicas.lock().unwrap();
+                    for replica in registered.iter_mut() {
+                        let _ = replica.stream.write_all(
+                            b"*3\r\n$8\r\nREPLCONF\r\n$6\r\nGETACK\r\n$1\r\n*\r\n",
+                        );
+                    }
+                }
+                let deadline = Instant::now() + Duration::from_millis(timeout);
+                loop {
+                    let count = {
+                        let registered = replicas.lock().unwrap();
+                        registered
+                            .iter()
+                            .filter(|replica| replica.ack.load(Ordering::Relaxed) >= offset)
+                            .count()
+                    };
+                    if count >= want || Instant::now() >= deadline {
+                        break format!(":{}\r\n", count).into_bytes();
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
             } else if name.as_slice() == b"UNWATCH" && args.len() == 1 {
                 // UNWATCH drops every watched key, so later changes to them no
                 // longer abort a transaction.
@@ -894,7 +961,16 @@ fn handle_client(
             if stream.write_all(&reply).is_err() {
                 return;
             }
+            if let Some(ack) = replica_ack.take() {
+                // From here the link only carries ACKs, so a thread of its own
+                // reads them and this loop is finished with the connection.
+                if let Ok(read_side) = stream.try_clone() {
+                    thread::spawn(move || replica_ack_reader(read_side, ack));
+                }
+                return;
+            }
             if is_write_command(&name) {
+                MASTER_OFFSET.fetch_add(raw.len(), Ordering::Relaxed);
                 broadcast_command(&replicas, &raw);
             }
         }
