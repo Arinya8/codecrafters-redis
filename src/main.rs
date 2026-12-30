@@ -3,7 +3,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -42,6 +42,11 @@ type Replicas = Arc<Mutex<Vec<ReplicaHandle>>>;
 /// once instead of asking the replicas anything.
 static MASTER_OFFSET: AtomicUsize = AtomicUsize::new(0);
 static LAST_WAIT_OFFSET: AtomicUsize = AtomicUsize::new(0);
+
+/// Where the RDB file lives, from --dir and --dbfilename. The defaults are the
+/// ones a real server uses.
+static RDB_DIR: OnceLock<String> = OnceLock::new();
+static RDB_FILENAME: OnceLock<String> = OnceLock::new();
 
 /// An empty RDB file (no keys in the database), sent to a replica after FULLRESYNC.
 const EMPTY_RDB: [u8; 88] = [
@@ -778,6 +783,26 @@ fn dispatch(
                 _ => b"-ERR value is not an integer or out of range\r\n".to_vec(),
             }
         }
+        // CONFIG GET answers with the parameter names and values as a flat
+        // array. Only the two RDB settings exist so far.
+        b"CONFIG" if args.len() >= 3 && args[1].eq_ignore_ascii_case(b"GET") => {
+            let mut pairs: Vec<Vec<u8>> = Vec::new();
+            for param in &args[2..] {
+                let value = if param.eq_ignore_ascii_case(b"dir") {
+                    RDB_DIR.get().cloned().unwrap_or_else(|| ".".to_string())
+                } else if param.eq_ignore_ascii_case(b"dbfilename") {
+                    RDB_FILENAME
+                        .get()
+                        .cloned()
+                        .unwrap_or_else(|| "dump.rdb".to_string())
+                } else {
+                    continue;
+                };
+                pairs.push(param.to_ascii_lowercase());
+                pairs.push(value.into_bytes());
+            }
+            array(&pairs)
+        }
         // As a master, the arguments of REPLCONF do not matter yet: acknowledge it.
         b"REPLCONF" => b"+OK\r\n".to_vec(),
         // INFO answers with the replication section; only the role key matters so
@@ -1178,6 +1203,14 @@ fn main() {
                 if let Ok(parsed) = value.parse() {
                     port = parsed;
                 }
+            }
+        } else if arg == "--dir" {
+            if let Some(value) = args.next() {
+                let _ = RDB_DIR.set(value);
+            }
+        } else if arg == "--dbfilename" {
+            if let Some(value) = args.next() {
+                let _ = RDB_FILENAME.set(value);
             }
         } else if arg == "--replicaof" {
             // The value is "<host> <port>".
