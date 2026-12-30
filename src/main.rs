@@ -5,7 +5,8 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::path::Path;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 type Store = Arc<Mutex<HashMap<Vec<u8>, (Vec<u8>, Option<Instant>)>>>;
 type Lists = Arc<Mutex<HashMap<Vec<u8>, Vec<Vec<u8>>>>>;
@@ -140,6 +141,178 @@ fn parse_timeout(raw: &[u8]) -> Option<f64> {
 
 fn parse_int(raw: &[u8]) -> Option<i64> {
     std::str::from_utf8(raw).ok()?.trim().parse().ok()
+}
+
+/// Read an RDB file into the key, value and expiry triples it holds. A file
+/// that is missing or cannot be read leaves the database empty, which is what a
+/// fresh server does.
+fn load_rdb(path: &Path) -> Vec<(Vec<u8>, Vec<u8>, Option<Instant>)> {
+    let data = match std::fs::read(path) {
+        Ok(data) => data,
+        Err(_) => return Vec::new(),
+    };
+    let mut reader = RdbReader { data: &data, pos: 0 };
+    match reader.take(9) {
+        Some(header) if &header[..5] == b"REDIS" => {}
+        _ => return Vec::new(),
+    }
+    let mut loaded = Vec::new();
+    // An expiry opcode applies to the key that follows it.
+    let mut expiry: Option<Instant> = None;
+    while let Some(opcode) = reader.byte() {
+        match opcode {
+            // Auxiliary field: two strings, metadata only.
+            0xFA => {
+                if reader.string().is_none() || reader.string().is_none() {
+                    break;
+                }
+            }
+            // Database selector, then the resize hint: no keys in either.
+            0xFE => {
+                if reader.length().is_none() {
+                    break;
+                }
+            }
+            0xFB => {
+                if reader.length().is_none() || reader.length().is_none() {
+                    break;
+                }
+            }
+            // Expiry in milliseconds, then in seconds.
+            0xFC => match reader.take(8) {
+                Some(bytes) => {
+                    let ms = u64::from_le_bytes(bytes.try_into().unwrap());
+                    expiry = deadline_from_unix_ms(ms);
+                }
+                None => break,
+            },
+            0xFD => match reader.take(4) {
+                Some(bytes) => {
+                    let secs = u32::from_le_bytes(bytes.try_into().unwrap());
+                    expiry = deadline_from_unix_ms(secs as u64 * 1000);
+                }
+                None => break,
+            },
+            // A string value: the key, then its value.
+            0x00 => {
+                let key = match reader.string() {
+                    Some(key) => key,
+                    None => break,
+                };
+                let value = match reader.string() {
+                    Some(value) => value,
+                    None => break,
+                };
+                if let Some(deadline) = expiry {
+                    // A key that expired before the file was read is not loaded.
+                    if deadline > Instant::now() {
+                        loaded.push((key, value, Some(deadline)));
+                    }
+                } else {
+                    loaded.push((key, value, None));
+                }
+                expiry = None;
+            }
+            // End of file, or a value type this stage does not handle yet.
+            _ => break,
+        }
+    }
+    loaded
+}
+
+/// Turn a unix timestamp in milliseconds into an instant this process can wait
+/// for. One already in the past becomes "now", so the key reads as gone.
+fn deadline_from_unix_ms(ms: u64) -> Option<Instant> {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+    let now_ms = now.as_millis() as u64;
+    let delta = ms.saturating_sub(now_ms);
+    Instant::now().checked_add(Duration::from_millis(delta))
+}
+
+/// A cursor over an RDB file's bytes.
+struct RdbReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> RdbReader<'a> {
+    fn byte(&mut self) -> Option<u8> {
+        let byte = *self.data.get(self.pos)?;
+        self.pos += 1;
+        Some(byte)
+    }
+
+    fn take(&mut self, count: usize) -> Option<&'a [u8]> {
+        let end = self.pos.checked_add(count)?;
+        let slice = self.data.get(self.pos..end)?;
+        self.pos = end;
+        Some(slice)
+    }
+
+    /// A length: the top two bits say how many bytes it occupies, and the
+    /// 0x80/0x81 forms hold a big-endian length in the bytes that follow.
+    fn length(&mut self) -> Option<usize> {
+        let first = self.byte()?;
+        match first >> 6 {
+            0 => Some((first & 0x3F) as usize),
+            1 => {
+                let second = self.byte()?;
+                Some((((first & 0x3F) as usize) << 8) | second as usize)
+            }
+            2 => match first {
+                0x80 => {
+                    let bytes = self.take(4)?;
+                    Some(u32::from_be_bytes(bytes.try_into().ok()?) as usize)
+                }
+                0x81 => {
+                    let bytes = self.take(8)?;
+                    Some(u64::from_be_bytes(bytes.try_into().ok()?) as usize)
+                }
+                _ => None,
+            },
+            // 11 means the value itself is encoded, which only strings can be.
+            _ => None,
+        }
+    }
+
+    /// A string: either a length and that many bytes, or an integer packed into
+    /// the length field.
+    fn string(&mut self) -> Option<Vec<u8>> {
+        let first = *self.data.get(self.pos)?;
+        if first >> 6 != 3 {
+            let len = self.length()?;
+            return Some(self.take(len)?.to_vec());
+        }
+        self.pos += 1;
+        match first & 0x3F {
+            0 => {
+                let byte = self.byte()? as i8;
+                Some(byte.to_string().into_bytes())
+            }
+            1 => {
+                let bytes = self.take(2)?;
+                Some(i16::from_le_bytes(bytes.try_into().ok()?).to_string().into_bytes())
+            }
+            2 => {
+                let bytes = self.take(4)?;
+                Some(i32::from_le_bytes(bytes.try_into().ok()?).to_string().into_bytes())
+            }
+            // LZF-compressed strings do not appear in the files these stages
+            // read, and this stage does not need their contents.
+            _ => None,
+        }
+    }
+}
+
+/// Match a key against a KEYS pattern: `*` stands for any run of bytes and `?`
+/// for exactly one.
+fn glob_match(pattern: &[u8], text: &[u8]) -> bool {
+    match pattern.first() {
+        None => text.is_empty(),
+        Some(b'*') => (0..=text.len()).any(|skip| glob_match(&pattern[1..], &text[skip..])),
+        Some(b'?') => !text.is_empty() && glob_match(&pattern[1..], &text[1..]),
+        Some(byte) => text.first() == Some(byte) && glob_match(&pattern[1..], &text[1..]),
+    }
 }
 
 /// Hand newly available elements to clients blocked in BLPOP, oldest waiter first.
@@ -783,6 +956,21 @@ fn dispatch(
                 _ => b"-ERR value is not an integer or out of range\r\n".to_vec(),
             }
         }
+        // KEYS lists the keys that match a pattern, leaving out the expired.
+        b"KEYS" if args.len() == 2 => {
+            let now = Instant::now();
+            let map = store.lock().unwrap();
+            let keys: Vec<Vec<u8>> = map
+                .iter()
+                .filter(|(_, (_, deadline))| match deadline {
+                    Some(deadline) => *deadline > now,
+                    None => true,
+                })
+                .map(|(key, _)| key.clone())
+                .filter(|key| glob_match(&args[1], key))
+                .collect();
+            array(&keys)
+        }
         // CONFIG GET answers with the parameter names and values as a flat
         // array. Only the two RDB settings exist so far.
         b"CONFIG" if args.len() >= 3 && args[1].eq_ignore_ascii_case(b"GET") => {
@@ -1222,6 +1410,22 @@ fn main() {
                         master = Some((host.to_string(), parsed));
                     }
                 }
+            }
+        }
+    }
+    // Load whatever the RDB file holds, so a restart keeps the dataset.
+    {
+        let dir = RDB_DIR.get().cloned().unwrap_or_else(|| ".".to_string());
+        let filename = RDB_FILENAME
+            .get()
+            .cloned()
+            .unwrap_or_else(|| "dump.rdb".to_string());
+        let path = Path::new(&dir).join(&filename);
+        let loaded = load_rdb(&path);
+        if !loaded.is_empty() {
+            let mut map = store.lock().unwrap();
+            for (key, value, expiry) in loaded {
+                map.insert(key, (value, expiry));
             }
         }
     }
